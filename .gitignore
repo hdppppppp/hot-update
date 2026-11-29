@@ -6,6 +6,7 @@ local.properties
 *.iml
 .idea/
 .vscode/
+__pycache__/
 
 # Node SDK 构建产物
 hotupdate-node/node_modules/

@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Exact commit to build when called by the release workflow
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ inputs.ref || github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch') }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  jvm:
+    name: Plugin and patch generator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+      - name: Test release preparation
+        run: python -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - name: Test and build instrumentation plugin
+        run: >-
+          bash ./gradlew -p build-logic --no-daemon --stacktrace --console=plain
+          test jar generatePomFileForPluginMavenPublication generateMetadataFileForPluginMavenPublication
+      - name: Test and package patch generator
+        run: >-
+          bash ./gradlew -p autopatch --no-daemon --stacktrace --console=plain
+          test distZip "-PreleaseVersion=$(tr -d '\r\n' < VERSION)"
+      - name: Upload JVM build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jvm-build
+          path: |
+            build-logic/build/libs/*.jar
+            build-logic/build/publications/pluginMaven/pom-default.xml
+            build-logic/build/publications/pluginMaven/module.json
+            autopatch/build/distributions/*.zip
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload JVM test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jvm-reports
+          path: |
+            build-logic/build/reports/tests/
+            build-logic/build/test-results/
+            autopatch/build/reports/tests/
+            autopatch/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  android:
+    name: Android library and example patch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+      - name: Install Android SDK 37
+        run: bash .github/scripts/setup_android.sh
+      - name: Test, lint and build Android library
+        run: >-
+          bash ./gradlew --no-daemon --stacktrace --console=plain
+          :hotupdate:testDebugUnitTest :hotupdate:lintRelease :hotupdate:assembleRelease
+          :hotupdate:sourceReleaseJar :hotupdate:generatePomFileForReleasePublication
+          :hotupdate:generateMetadataFileForReleasePublication :patch:buildPatch
+      - name: Upload Android library artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-build
+          # Common ancestor is hotupdate/build; release restores it to the same path.
+          path: |
+            hotupdate/build/outputs/aar/*-release.aar
+            hotupdate/build/intermediates/source_jar/release/*-sources.jar
+            hotupdate/build/publications/release/pom-default.xml
+            hotupdate/build/publications/release/module.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload example patch
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: example-patch
+          path: patch/build/patch/patch-*.apk
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload Android test and lint reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-reports
+          path: |
+            hotupdate/build/reports/
+            hotupdate/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 14

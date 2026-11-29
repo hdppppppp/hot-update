@@ -153,6 +153,38 @@ npm start -- --port 4730 --token <管理令牌> --data ./data
 `patch` 通过 `-PhostClasses="dir1;dir2"` 指向宿主 `build/tmp/kotlin-classes/release`；
 Android SDK 从 `local.properties` 的 `sdk.dir` 或 `ANDROID_HOME` 读取。
 
+## CI/CD
+
+[CI 工作流](.github/workflows/ci.yml) 在 PR、推送到 `main` 以及手动运行时执行：
+
+- Android：单测、lint、release AAR、源码包、发布元数据及示例补丁打包。
+- JVM：插桩插件与补丁生成器的测试、插件 JAR、补丁生成器 ZIP，以及发布脚本测试。
+
+使用 JDK 21、Android Platform 37.0 和固定版本的 GitHub Actions。测试与 lint 报告无论成功失败
+都会保留 14 天；成功后可在 Actions 页面下载 `android-build`、`jvm-build` 和 `example-patch`。
+示例补丁仅用于验证构建，实际业务补丁仍需针对宿主版本生成。
+
+[Release 工作流](.github/workflows/release.yml) 在推送 `vX.Y.Z` 标签时执行，也可从 Actions 页面
+选择现有标签手动运行。先将根目录 [VERSION](VERSION) 更新为新版本并合并到 `main`，再打标签：
+
+```bash
+git switch main
+git pull --ff-only
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+标签版本必须与该提交的 `VERSION` 完全一致，且提交属于 `main` 历史并包含工作流。
+发布会固定到标签的提交，重新通过完整 CI，再将以下文件和 `SHA256SUMS` 上传到 GitHub Release：
+
+- Android AAR、源码 JAR、POM 与 Gradle module metadata。
+- 插桩插件 JAR、POM 与 Gradle module metadata。
+- 可直接运行的 autopatch ZIP（通过 `-PreleaseVersion` 与本次版本对齐）。
+
+上传完成后 Release 才公开；失败留下的草稿可通过重跑继续，已经公开的版本不会被覆盖。
+`v1.0.1-rc.1` 这类标签会标为预发布。发布使用 GitHub 自动提供的令牌，无需额外 Secret；
+JitPack 继续按标签构建 Maven 依赖。
+
 ## 不可破坏的约定
 
 1. **包名固定**：`com.taotao.music.update` / `com.taotao.music.hotfix` 是插桩白名单、

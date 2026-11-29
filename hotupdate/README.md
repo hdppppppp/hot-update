@@ -17,7 +17,43 @@ dependencies {
 }
 ```
 
-### 2. 实现宿主契约（模块唯一需要你写的东西）
+### 2. 配置安装权限与 FileProvider
+
+模块不自动声明安装权限，宿主必须在 `app/src/main/AndroidManifest.xml` 中配置：
+
+```xml
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <application>
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>
+```
+
+创建 `app/src/main/res/xml/file_paths.xml`：
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path name="hotupdate" path="update/" />
+</paths>
+```
+
+已有 FileProvider 时，将这个 `files-path` 合并到已有 paths 文件，并确保 authority 为
+`${applicationId}.fileprovider`。Android 8+ 首次安装会打开“安装未知应用”授权页，返回应用后再点安装。
+生产环境的检查和下载地址均使用 HTTPS；配套 Node 服务通过 HTTPS 反代部署时，设置
+`publicEndpoint: "https://updates.example.com"`（CLI：`--public-endpoint`）。
+
+### 3. 实现宿主契约
 
 ```kotlin
 class MyUpdateHost(context: Context) : UpdateHost {
@@ -35,7 +71,7 @@ class MyUpdateHost(context: Context) : UpdateHost {
 
 ```kotlin
 class MemoryConfigStore : UpdateConfigStore {
-    private var values: Map<String, String> = emptyMap()
+    @Volatile private var values: Map<String, String> = emptyMap()
     override fun save(values: Map<String, String>, version: Long) { this.values = values }
     override fun text(key: String, default: String) = values[key] ?: default
     override fun boolean(key: String, default: Boolean) = values[key]?.toBooleanStrictOrNull() ?: default
@@ -44,7 +80,7 @@ class MemoryConfigStore : UpdateConfigStore {
 }
 ```
 
-### 3. Application.onCreate 里两行启用
+### 4. Application.onCreate 里启用
 
 ```kotlin
 class MyApp : Application() {
@@ -65,14 +101,18 @@ class MyApp : Application() {
 }
 ```
 
-### 4. 平稳运行后确认补丁可用（自愈机制的另一半）
+### 5. 平稳运行后确认补丁可用
 
 ```kotlin
 // 应用正常跑起来之后（例如启动 5 秒后）调用，不要在 onCreate 里立刻调：
 myApp.hotUpdate.updateManager.confirmPatch(myApp.activePatchVersion)
 ```
 
-### 5. 界面读状态（可选）
+即使启动时补丁版本为 `0` 也要调用，表示宿主已经稳定启动。在这之后才下载完成、或会话中途
+安装的每个新补丁，管理器都会独立等待 5 秒再按补丁版本确认。旧版本的延迟确认不会提前确认新补丁。
+传入的作用域应覆盖应用进程生命周期；取消作用域会停止检查和待执行的确认。
+
+### 6. 界面读状态（可选）
 
 `UpdateManager` 的 `status` / `manualResult` / `activePatchVersion` 是 Compose 状态，
 Compose 客户端直接观察即可；强制更新门禁 UI 参考桃桃主 App 的 `ui/update/UpdateGate.kt`
@@ -95,6 +135,7 @@ Compose 客户端直接观察即可；强制更新门禁 UI 参考桃桃主 App 
 | 失败重试 | `updateManager.retry()` |
 | 读远程配置 | `updateManager.remoteConfig.text/boolean/int(key, default)` |
 | 非 Compose 订阅状态 | `updateManager.statusFlow`（StateFlow）与 `updateManager.events`（SharedFlow） |
+| 订阅补丁版本 | `updateManager.activePatchVersionFlow`（StateFlow） |
 
 ## 非 Compose 客户端接入（StateFlow）
 
@@ -118,12 +159,22 @@ scope.launch {
 // 事件流：手动检查结果（与 manualResult 同源），新订阅者重放最近 1 条
 scope.launch {
     manager.events.collect { event ->
-        if (event is HotUpdateEvent.ManualResult) showToast(event.message)
+        if (event is HotUpdateEvent.ManualResult) {
+            showToast(event.message)
+            manager.consumeManualResult()
+        }
     }
 }
 ```
 
 宿主经 `HotUpdate.create(..., scope = 自己的作用域)` 传入作用域可统一生命周期。
+
+## 开启业务代码热修
+
+在实际声明业务类的每个 Android 模块应用 `com.taotao.hotfix` 插件，并将 `includedPackages`
+设为自己的业务包（斜杠形式）。插件会为这些包生成 R8 keep 规则，库模块还会将规则随 AAR 传递给宿主。
+生成补丁时的 `--allow` 必须与该范围一致；R8 保留规则必须从基线 APK 构建时就启用，不能事后补加。
+只接整包更新和远程配置时无需给宿主业务模块插桩。
 
 ## 服务端接口（配套 Node SDK 见 `../hotupdate-node/`）
 

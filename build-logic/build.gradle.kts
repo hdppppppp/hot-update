@@ -36,7 +36,11 @@ dependencies {
     // ASM 用来改字节码。AGP 8.7 内部用的是 ASM 9.x，这里对齐大版本避免 ClassReader 版本报错。
     implementation("org.ow2.asm:asm:9.7")
     implementation("org.ow2.asm:asm-commons:9.7")
+    testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.12.2")
 }
+
+tasks.test { useJUnitPlatform() }
 
 gradlePlugin {
     plugins {

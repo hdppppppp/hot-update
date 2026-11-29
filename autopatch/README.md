@@ -41,6 +41,14 @@
 ⑤ 打包    （交给宿主的 :patch:buildPatch）               → d8 打成补丁 DEX
 ```
 
+本仓库打包生成器产物时，显式传入第 ④ 步的输出目录，入口类和 `Refl.class` 会一起进入 DEX：
+
+```powershell
+.\gradlew.bat :patch:buildPatch -PpatchClasses="生成器的out目录" -PpatchVersion=1
+```
+
+省略 `patchClasses` 时编译的是仓库内的手写示例补丁。
+
 ①②③ 是「**自动识别能不能热修**」；④ 已实现：实例/静态成员访问统一改写成
 `io.autopatch.runtime.Refl` 的反射（随补丁 DEX 下发），唯一不支持的是 `new` 宿主类型
 （闸门在 ③ 就会拒绝这类改动）。

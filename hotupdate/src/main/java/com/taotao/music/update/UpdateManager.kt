@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.taotao.music.hotfix.HotfixInstaller
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -44,19 +46,11 @@ class UpdateManager(
     private val installer = UpdateInstaller(appContext)
     private val hotfix = HotfixInstaller(appContext, host.userAgent)
 
-    init {
-        // 单向桥接：flow 是事实源，Compose 状态只是它的视图。
-        // 订阅发生在构造线程（主线程），所有写路径都会先落 flow 再由这里同步给 Compose。
-        scope.launch {
-            _statusFlow.collect { status = it }
-        }
-    }
-
     /** 远程配置缓存，界面可直接读取，取不到时用代码内默认值。 */
     val remoteConfig: UpdateConfigStore get() = host.config
 
-    /** 同一时刻只允许一次检查。原来靠读 status 判断，两个协程可能同时通过。 */
-    private val checkLock = Mutex()
+    /** 检查和下载互斥；状态从 flow 同步读取，避免 Compose 桥接尚未执行时重复进入。 */
+    private val operationLock = Mutex()
 
     /**
      * 状态的单一事实源。Compose 客户端仍直接读 [status] 等属性（零改动）；
@@ -77,6 +71,8 @@ class UpdateManager(
      */
     val statusFlow: StateFlow<UpdateStatus> = _statusFlow.asStateFlow()
 
+    private val currentStatus: UpdateStatus get() = _statusFlow.value
+
     /**
      * 手动检查的结果，供界面弹一次提示后自行清空。
      * 后台检查刻意不写它 —— 网络不好不该打扰用户。
@@ -88,7 +84,7 @@ class UpdateManager(
      * 手动检查结果与下载进度错误的回调通道（非 Compose 客户端用）。
      *
      * SharedFlow 会重放最近 1 条 manualResult，新订阅者也能立刻拿到
-     * 当前待展示的提示；不需要提示时值为 null 也会发一条，便于清 UI。
+     * 当前待展示的提示；consumeManualResult 会清除重放缓存。
      */
     private val _events = MutableSharedFlow<HotUpdateEvent>(replay = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -105,12 +101,22 @@ class UpdateManager(
      * `check()` 是网络调用，可能比"平稳运行后确认"那个 5 秒延迟先跑完。
      * 初值留 0 的话，启动时已经加载好的补丁会被判成"有新补丁"再下载一遍。
      *
-     * **必须是 Compose 状态**：界面靠它的变化重新触发确认效果。做成普通 var 的话，
-     * 会话中途装上的补丁永远等不到确认 —— 尝试计数一直是 1，下次启动就被判成
-     * "加载后启动失败"而回滚。表现是"点重试能生效，但一重启就没了"。
+     * Compose 客户端可以直接观察；普通 View/Service 可订阅 activePatchVersionFlow。
+     * 新补丁的确认由 PatchConfirmation 按版本独立调度。
      */
     var activePatchVersion by mutableStateOf(initialPatchVersion)
         private set
+
+    private val _activePatchVersionFlow = MutableStateFlow(initialPatchVersion)
+    val activePatchVersionFlow: StateFlow<Int> = _activePatchVersionFlow.asStateFlow()
+
+    private val patchConfirmation = PatchConfirmation(scope, initialPatchVersion) { version -> hotfix.confirm(version) }
+
+    init {
+        // Main.immediate 可能立即执行，所有被订阅字段和 Compose delegate 必须先初始化。
+        scope.launch(Dispatchers.Main.immediate) { _statusFlow.collect { status = it } }
+        scope.launch(Dispatchers.Main.immediate) { _activePatchVersionFlow.collect { activePatchVersion = it } }
+    }
 
     /**
      * 确认热修复补丁可用。
@@ -118,12 +124,11 @@ class UpdateManager(
      * 必须在应用**平稳跑起来之后**调用，不是刚启动就调 —— 这是自愈机制的另一半：
      * 加载前记了尝试计数，只有走到这里才清零；太早调等于把保护关掉。
      *
-     * [activeVersion] 是**启动时**加载到的版本。会话中途装上的补丁不能被它覆盖回去，
-     * 所以这里取两者较大的那个。
+     * [activeVersion] 是宿主已经观察并确认稳定的版本。旧版本的确认不能清掉新补丁的
+     * 回滚标记；应用确认稳定后，中途安装的每个新补丁会独立观察 5 秒再确认。
      */
     fun confirmPatch(activeVersion: Int) {
-        activePatchVersion = maxOf(activePatchVersion, activeVersion)
-        hotfix.confirm()
+        patchConfirmation.confirmAppStable(activeVersion)
     }
 
     /**
@@ -137,17 +142,20 @@ class UpdateManager(
      * 会话中途会被响应头触发重查，抹掉状态等于让用户刚看到的更新提示消失。
      */
     suspend fun check(manual: Boolean = false) {
-        if (status.stage == UpdateStage.DOWNLOADING) return
         // tryLock 而不是 lock：重复触发直接丢弃，不排队。
-        if (!checkLock.tryLock()) return
+        if (!operationLock.tryLock()) return
+        val previous = currentStatus
         try {
-            val previous = status
             publishStatus(previous.copy(stage = UpdateStage.CHECKING))
             val result = runCatching {
                 withContext(Dispatchers.IO) {
                     api.bootstrap(installedVersionCode, Build.VERSION.SDK_INT, host.deviceId(), channel)
                 }
             }.getOrElse {
+                if (it is CancellationException) {
+                    publishStatus(previous)
+                    throw it
+                }
                 // 失败时回到检查前的状态，而不是造一个全新的 UP_TO_DATE。
                 publishStatus(if (previous.stage == UpdateStage.CHECKING) UpdateStatus(stage = UpdateStage.UP_TO_DATE) else previous)
                 if (manual) publishManualResult("检查更新失败，请稍后再试")
@@ -158,11 +166,16 @@ class UpdateManager(
 
             // 热修复始终后台静默安装；用户只关心整包版本，不展示补丁状态或失败细节。
             result.patch?.let { patch ->
-                val ok = withContext(Dispatchers.IO) {
-                    hotfix.install(patch, installedVersionCode, activePatchVersion)
-                }
-                if (ok) {
-                    activePatchVersion = patch.patchVersion
+                withContext(Dispatchers.IO) {
+                    val currentVersion = _activePatchVersionFlow.value
+                    if (hotfix.install(patch, installedVersionCode, currentVersion)) {
+                        // 在回到调用者前记录加载结果；调用者取消不能丢掉已经生效补丁的确认。
+                        _activePatchVersionFlow.value = patch.patchVersion
+                        patchConfirmation.activated(patch.patchVersion)
+                    } else if (currentVersion > 0 && patch.patchVersion > currentVersion) {
+                        // 替换期间旧版本的确认可能被存储层版本保护忽略；恢复后重新观察旧补丁。
+                        patchConfirmation.activated(currentVersion)
+                    }
                 }
             }
 
@@ -186,8 +199,14 @@ class UpdateManager(
                     UpdateStatus(stage = UpdateStage.AVAILABLE, release = release, forced = result.forced)
                 },
             )
+        } catch (error: CancellationException) {
+            publishStatus(previous)
+            throw error
+        } catch (error: Exception) {
+            publishStatus(previous)
+            if (manual) publishManualResult("检查更新失败，请稍后再试")
         } finally {
-            checkLock.unlock()
+            operationLock.unlock()
         }
     }
 
@@ -201,8 +220,8 @@ class UpdateManager(
         if (latestVersionCode <= installedVersionCode) return
         if (latestVersionCode == dismissedVersionCode()) return
         // 已经发现同一个版本就不用再查了。
-        if (status.release?.versionCode == latestVersionCode) return
-        if (status.stage == UpdateStage.DOWNLOADING || status.stage == UpdateStage.READY) return
+        if (currentStatus.release?.versionCode == latestVersionCode) return
+        if (currentStatus.stage == UpdateStage.DOWNLOADING || currentStatus.stage == UpdateStage.READY) return
         check()
     }
 
@@ -211,36 +230,46 @@ class UpdateManager(
      * 所以每次请求只做两个整数比较，不会把 Bootstrap 变成高频轮询。
      */
     suspend fun onLatestPatchHint(latestPatchVersion: Int) {
-        if (latestPatchVersion <= activePatchVersion) return
+        if (latestPatchVersion <= _activePatchVersionFlow.value) return
         check()
     }
 
-    fun consumeManualResult(): String? = manualResult?.also { manualResult = null }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun consumeManualResult(): String? = manualResult?.also {
+        manualResult = null
+        _events.resetReplayCache()
+    }
 
     /** 下载安装包。完成后停在 [UpdateStage.READY]，由用户点击触发安装。 */
     suspend fun download() {
-        val release = status.release ?: return
-        if (status.stage == UpdateStage.DOWNLOADING) return
-        publishStatus(status.copy(stage = UpdateStage.DOWNLOADING, progressPercent = 0, error = null))
-        runCatching {
-            withContext(Dispatchers.IO) {
-                downloader.download(release) { percent ->
-                    // 进度回调在 IO 线程；StateFlow.value 写入线程安全，Compose 侧由桥接调度到主线程。
-                    publishStatus(status.copy(progressPercent = percent))
+        if (!operationLock.tryLock()) return
+        try {
+            val previous = currentStatus
+            val release = previous.release ?: return
+            publishStatus(previous.copy(stage = UpdateStage.DOWNLOADING, progressPercent = 0, error = null))
+            try {
+                val apk = withContext(Dispatchers.IO) {
+                    downloader.download(release) { percent ->
+                        _statusFlow.update { it.copy(progressPercent = percent) }
+                    }
                 }
+                publishStatus(currentStatus.copy(stage = UpdateStage.READY, progressPercent = 100, apk = apk))
+            } catch (error: CancellationException) {
+                publishStatus(previous)
+                throw error
+            } catch (error: Exception) {
+                publishStatus(currentStatus.copy(stage = UpdateStage.FAILED, error = error.message ?: "下载失败，请重试"))
             }
-        }.onSuccess { apk ->
-            publishStatus(status.copy(stage = UpdateStage.READY, progressPercent = 100, apk = apk))
-        }.onFailure { error ->
-            publishStatus(status.copy(stage = UpdateStage.FAILED, error = error.message ?: "下载失败，请重试"))
+        } finally {
+            operationLock.unlock()
         }
     }
 
     /** 唤起安装。失败时把原因写进状态供界面提示。 */
     fun install() {
-        val apk = status.apk ?: return
+        val apk = currentStatus.apk ?: return
         installer.install(apk)?.let { reason ->
-            publishStatus(status.copy(stage = UpdateStage.FAILED, error = reason))
+            publishStatus(currentStatus.copy(stage = UpdateStage.FAILED, error = reason))
         }
     }
 
@@ -249,16 +278,21 @@ class UpdateManager(
      * 记下版本号并持久化：否则会话中途的重查会让刚划掉的弹窗立刻复活。
      */
     fun dismiss() {
-        if (status.forced) return
-        status.release?.versionCode?.let { host.commitDismissed(it) }
-        publishStatus(UpdateStatus(stage = UpdateStage.UP_TO_DATE))
+        if (!operationLock.tryLock()) return
+        try {
+            if (currentStatus.forced) return
+            currentStatus.release?.versionCode?.let { host.commitDismissed(it) }
+            publishStatus(UpdateStatus(stage = UpdateStage.UP_TO_DATE))
+        } finally {
+            operationLock.unlock()
+        }
     }
 
     private fun dismissedVersionCode(): Long = host.dismissedVersionCode()
 
     /** 失败后重试：已下载的分片会被续传复用。 */
     suspend fun retry() {
-        if (status.release == null) check(manual = true) else download()
+        if (currentStatus.release == null) check(manual = true) else download()
     }
 
     /**

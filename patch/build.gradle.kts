@@ -44,8 +44,18 @@ val hostClasses = (project.findProperty("hostClasses") as String?)
 // update/hotfix 两包在 :hotupdate 模块里，补丁引用其中的类型需要它的编译产物。
 val hotupdateClasses = rootProject.file("hotupdate/build/tmp/kotlin-classes/release")
 
-/** 编译期需要 android.jar，但它由宿主提供，不能进补丁。 */
-val androidJar: File by lazy { file("$sdkDirectory/platforms/android-35/android.jar") }
+/** 与库使用同一个 SDK；可用 -Photupdate.compileSdk=... 一起覆盖。 */
+val androidApi = providers.gradleProperty("hotupdate.compileSdk").getOrElse("37")
+val androidJar: File by lazy {
+    // 新 SDK 管理器以 android-37.0 命名整级平台，兼容既有 android-37 安装布局。
+    listOf(androidApi, "$androidApi.0").distinct()
+        .map { file("$sdkDirectory/platforms/android-$it/android.jar") }
+        .firstOrNull { it.isFile }
+        ?: error("找不到 Android $androidApi 的 android.jar，请安装对应 SDK Platform")
+}
+
+// 自动生成器输出的是 class 目录，必须直接交给 d8，不能再编译仓库里的示例入口。
+val generatedPatchClasses = providers.gradleProperty("patchClasses")
 
 // 补丁编译依赖 hotupdate 的 release 编译产物（PatchEntry / PatchDispatcher 等接口）。
 tasks.named("compileKotlin") { dependsOn(":hotupdate:compileReleaseKotlin") }
@@ -78,7 +88,11 @@ java {
 val buildPatch by tasks.registering {
     group = "热修复"
     description = "编译补丁并打包成可下发的补丁包"
-    dependsOn(tasks.named("classes"))
+    if (generatedPatchClasses.isPresent) {
+        dependsOn(":hotupdate:compileReleaseKotlin")
+    } else {
+        dependsOn(tasks.named("classes"))
+    }
 
     doLast {
         val buildTools = file("$sdkDirectory/build-tools").listFiles()
@@ -88,14 +102,21 @@ val buildPatch by tasks.registering {
         val d8 = file("$buildTools/d8.bat").takeIf { it.exists() } ?: file("$buildTools/d8")
         check(d8.exists()) { "找不到 d8：$d8" }
 
-        val classesDir = layout.buildDirectory.dir("classes/kotlin/main").get().asFile
+        val classesDir = generatedPatchClasses.orNull?.let { rootProject.file(it) }
+            ?: layout.buildDirectory.dir("classes/kotlin/main").get().asFile
+        check(classesDir.isDirectory) { "找不到补丁 class 目录：$classesDir" }
         val classFiles = classesDir.walkTopDown().filter { it.extension == "class" }.toList()
         check(classFiles.isNotEmpty()) {
-            "补丁模块里没有编译产物。请先在 patch/src/main/kotlin 下写好 PatchEntryImpl"
+            "补丁目录里没有 class；先生成补丁，或编译示例 PatchEntryImpl"
         }
 
         val outputDir = layout.buildDirectory.dir("patch").get().asFile.apply { mkdirs() }
-        outputDir.listFiles()?.forEach { it.delete() }
+        check(classesDir.canonicalFile != outputDir.canonicalFile &&
+            !classesDir.canonicalFile.toPath().startsWith(outputDir.canonicalFile.toPath())) {
+            "补丁 class 输入不能放在会被清理的输出目录内"
+        }
+        outputDir.listFiles()?.filter { it.name.matches(Regex("classes[0-9]*[.]dex|patch-[0-9]+[.]apk")) }
+            ?.forEach { check(it.delete()) { "无法清理旧补丁产物：$it" } }
 
         // d8 需要 android.jar 做 library，否则引用 android.* 的类会报缺符号。
         // 宿主类作为 classpath 而不是输入：只是给 d8 解析引用用，不会进 dex。

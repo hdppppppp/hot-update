@@ -18,7 +18,7 @@ import { bucketOf } from "./bucket.js";
  *   带有效/过期令牌按 `user:<id>` 分桶，未登录退回 `device:<deviceId>`。
  * - GET /api/v1/app/apk/:versionCode        → 安装包字节（支持 Range/HEAD/ETag）
  * - GET /api/v1/app/patch/:target/:version  → 补丁字节
- * - POST /api/v1/admin/…（管理接口，Bearer 静态令牌）：releases / releases/link /
+ * - POST /api/v1/app/admin/…（管理接口，Bearer 静态令牌）：releases / releases/link /
  *   rollout / min-version / patches / patch-rollout / config / releases/list…
  *
  * 有意从简的部分（参考实现的定位决定的，README 里已说明）：
@@ -71,6 +71,10 @@ export type HotUpdateServerOptions = {
   dataDir?: string;
   /** JSON 快照路径；给了就启动时加载、每次写入后落盘。 */
   persistPath?: string;
+  /** 对外下载基址（如 https://updates.example.com），优先于请求头；可带反代路径前缀。 */
+  publicEndpoint?: string;
+  /** 显式信任反代设置的 X-Forwarded-Proto/Host；仅用于已隔离、会覆盖这些头的反代后端。 */
+  trustProxy?: boolean;
 };
 
 export type HotUpdateServer = {
@@ -88,6 +92,7 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
   const port = options.port ?? 4730;
   const dataDir = resolve(options.dataDir ?? join(process.cwd(), ".hotupdate-data"));
   const adminToken = options.adminToken;
+  const publicEndpoint = options.publicEndpoint === undefined ? undefined : normalizePublicEndpoint(options.publicEndpoint);
 
   // ---- 内存存储 ----
   let nextId = 1;
@@ -130,39 +135,47 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
   });
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    // URL 解析只需路径与查询参数；下发地址的 host 一律从 Host 请求头取
-    //（服务可能监听在动态端口/反代后面，兜底 base 的端口不可信）。
+    // 路由解析不依赖外部主机名；下载地址另按 publicEndpoint / 受信反代 / 直连来源决定。
     const url = new URL(request.url ?? "/", "http://internal.invalid");
-    const requestHost = String(request.headers.host ?? "localhost");
     const path = url.pathname;
     const method = (request.method ?? "GET").toUpperCase();
 
     // ---- 公开接口 ----
-    if (method === "GET" && path === "/api/v1/app/bootstrap") return bootstrap(request, response, url, requestHost);
+    if (method === "GET" && path === "/api/v1/app/bootstrap") {
+      let endpoint: string;
+      try {
+        endpoint = publicEndpoint ?? endpointFromRequest(request, options.trustProxy ?? false);
+      } catch {
+        return sendJson(response, 400, { code: 4005, message: "下载地址来源不合法" });
+      }
+      return bootstrap(request, response, url, endpoint);
+    }
     if ((method === "GET" || method === "HEAD") && /^\/api\/v1\/app\/apk\/\d+$/.test(path)) {
-      return serveApk(request, response, Number(path.split("/").pop()), url, requestHost);
+      return serveApk(request, response, Number(path.split("/").pop()), url);
     }
     if ((method === "GET" || method === "HEAD") && /^\/api\/v1\/app\/patch\/\d+\/\d+$/.test(path)) {
       // /api/v1/app/patch/:target/:patchVersion → split 后 [,"api","v1","app","patch",target,version]
       const parts = path.split("/");
-      return servePatch(request, response, Number(parts[5]), Number(parts[6]), url, requestHost);
+      return servePatch(request, response, Number(parts[5]), Number(parts[6]), url);
     }
 
     // ---- 管理接口 ----
-    if (path.startsWith("/api/v1/admin/")) {
+    // SDK / 主服务使用 app/admin；旧版参考服务的 /admin 路由继续兼容。
+    const adminPath = path.startsWith("/api/v1/app/admin/") ? path.replace("/api/v1/app/admin/", "/api/v1/admin/") : path;
+    if (adminPath.startsWith("/api/v1/admin/")) {
       if (!adminToken) return sendJson(response, 401, { code: 4031, message: "管理接口未启用" });
       const auth = String(request.headers.authorization ?? "");
       if (auth !== `Bearer ${adminToken}`) {
         return sendJson(response, 401, { code: 4031, message: "管理员会话无效" });
       }
-      return admin(request, response, method, path, url);
+      return admin(request, response, method, adminPath, url);
     }
 
     sendJson(response, 404, { code: 4040, message: "接口不存在" });
   }
 
   // ---- bootstrap：与主服务端 ReleaseService.resolveUpdate/resolvePatch 同判定 ----
-  function bootstrap(request: IncomingMessage, response: ServerResponse, url: URL, requestHost: string): void {
+  function bootstrap(request: IncomingMessage, response: ServerResponse, url: URL, endpoint: string): void {
     const channel = url.searchParams.get("channel") ?? "release";
     const versionCode = Number(url.searchParams.get("versionCode") ?? 0);
     const sdk = Number(url.searchParams.get("sdk") ?? 0);
@@ -196,7 +209,7 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
           forced,
           versionCode: target.version_code,
           versionName: target.version_name,
-          apkUrl: apkUrlOf(url, requestHost, channel, target),
+          apkUrl: apkUrlOf(endpoint, channel, target),
           apkSize: target.apk_size,
           apkSha256: target.apk_sha256,
           releaseNote: target.release_note,
@@ -207,7 +220,7 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
     // 有整包更新时不下发补丁（与主服务端一致）。
     const patch = target
       ? { available: false }
-      : resolvePatch(channel, versionCode, subject, url, requestHost);
+      : resolvePatch(channel, versionCode, subject, endpoint);
 
     sendJson(response, 200, {
       code: 0,
@@ -222,7 +235,7 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
     });
   }
 
-  function resolvePatch(channel: string, versionCode: number, subject: string, url: URL, requestHost: string) {
+  function resolvePatch(channel: string, versionCode: number, subject: string, endpoint: string) {
     const candidates = [...patches.values()]
       .filter((p) => p.channel === channel && p.target_version_code === versionCode && p.enabled === 1)
       .sort((a, b) => b.patch_version - a.patch_version);
@@ -232,7 +245,7 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
       available: true,
       patchVersion: target.patch_version,
       targetVersionCode: target.target_version_code,
-      url: patchUrlOf(url, requestHost, channel, target),
+      url: patchUrlOf(endpoint, channel, target),
       size: target.patch_size,
       sha256: target.patch_sha256,
       note: target.note,
@@ -240,7 +253,7 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
   }
 
   // ---- 文件下发（Range/ETag/HEAD 都支持；路径白名单防穿越） ----
-  function serveApk(request: IncomingMessage, response: ServerResponse, versionCode: number, url: URL, _requestHost: string): void {
+  function serveApk(request: IncomingMessage, response: ServerResponse, versionCode: number, url: URL): void {
     const channel = url.searchParams.get("channel") ?? "release";
     const release = [...releases.values()].find(
       (r) => r.channel === channel && r.version_code === versionCode && r.enabled === 1,
@@ -260,7 +273,6 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
     targetVersionCode: number,
     patchVersion: number,
     url: URL,
-    _requestHost: string,
   ): void {
     const channel = url.searchParams.get("channel") ?? "release";
     const patch = [...patches.values()].find(
@@ -360,8 +372,10 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
 
     if (method === "POST" && path === "/api/v1/admin/releases/link") {
       const body = (await readJsonBody(request).catch(() => ({}))) as Record<string, any>;
-      if (typeof body.versionCode !== "number" || typeof body.apkUrl !== "string" || typeof body.versionName !== "string") {
-        return sendJson(response, 400, { code: 4005, message: "versionCode/versionName/apkUrl 必填" });
+      if (!Number.isInteger(body.versionCode) || body.versionCode <= 0 ||
+          typeof body.versionName !== "string" || !/^\d+(\.\d+)*$/.test(body.versionName) ||
+          typeof body.apkUrl !== "string" || !isHttpUrl(body.apkUrl)) {
+        return sendJson(response, 400, { code: 4005, message: "versionCode/versionName/apkUrl 不合法" });
       }
       upsertRelease({
         channel: body.channel ?? "release",
@@ -389,6 +403,30 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
       if (!record) return sendJson(response, 404, { code: 4041, message: "版本不存在" });
       record.rollout_percent = clampPercent(String(body.percent ?? 0));
       if (body.enabled !== undefined) record.enabled = body.enabled ? 1 : 0;
+      await persist();
+      return sendJson(response, 200, { code: 0, message: "ok" });
+    }
+
+    if (method === "POST" && path === "/api/v1/admin/releases/edit") {
+      const body = (await readJsonBody(request).catch(() => ({}))) as Record<string, any>;
+      const record = [...releases.values()].find(
+        (r) => r.channel === (body.channel ?? "release") && r.version_code === body.versionCode,
+      );
+      if (!record) return sendJson(response, 404, { code: 4041, message: "版本不存在" });
+      if ((body.releaseNote !== undefined && typeof body.releaseNote !== "string") ||
+          (body.apkUrl !== undefined && typeof body.apkUrl !== "string")) {
+        return sendJson(response, 400, { code: 4005, message: "releaseNote/apkUrl 必须是字符串" });
+      }
+      if (body.apkUrl !== undefined) {
+        if (body.apkUrl && !isHttpUrl(body.apkUrl)) {
+          return sendJson(response, 400, { code: 4005, message: "apkUrl 必须是 http/https 下载地址" });
+        }
+        if (!body.apkUrl && !record.apk_file) {
+          return sendJson(response, 400, { code: 4005, message: "外链版本没有本地安装包，不能清空 apkUrl" });
+        }
+        record.apk_url = body.apkUrl;
+      }
+      if (body.releaseNote !== undefined) record.release_note = body.releaseNote;
       await persist();
       return sendJson(response, 200, { code: 0, message: "ok" });
     }
@@ -528,16 +566,16 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
     return Object.fromEntries(entries.map(([key, c]) => [key, c.value]));
   }
 
-  function apkUrlOf(url: URL, requestHost: string, channel: string, release: ReleaseRecord): string {
+  function apkUrlOf(endpoint: string, channel: string, release: ReleaseRecord): string {
     if (release.apk_url) return release.apk_url;
     const query = channel === "release" ? "" : `?channel=${encodeURIComponent(channel)}`;
-    return `http://${requestHost}/api/v1/app/apk/${release.version_code}${query}`;
+    return `${endpoint}/api/v1/app/apk/${release.version_code}${query}`;
   }
 
-  function patchUrlOf(url: URL, requestHost: string, channel: string, patch: PatchRecord): string {
+  function patchUrlOf(endpoint: string, channel: string, patch: PatchRecord): string {
     if (patch.patch_url) return patch.patch_url;
     const query = channel === "release" ? "" : `?channel=${encodeURIComponent(channel)}`;
-    return `http://${requestHost}/api/v1/app/patch/${patch.target_version_code}/${patch.patch_version}${query}`;
+    return `${endpoint}/api/v1/app/patch/${patch.target_version_code}/${patch.patch_version}${query}`;
   }
 
   function clampPercent(raw: string): number {
@@ -564,6 +602,44 @@ export function createHotUpdateServer(options: HotUpdateServerOptions = {}): Hot
 }
 
 // ---- 小工具 ----
+
+/** 基址允许路径前缀，禁止凭据、查询和片段，避免拼接出不同含义的下载 URL。 */
+function normalizePublicEndpoint(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error("publicEndpoint 必须是完整的 http/https 地址");
+  }
+  if (!isHttpUrl(raw) || url.username || url.password || /[?#]/.test(url.href)) {
+    throw new Error("publicEndpoint 必须是无凭据、查询参数或片段的 http/https 地址");
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
+function isHttpUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    return (url.protocol === "http:" || url.protocol === "https:") && Boolean(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function endpointFromRequest(request: IncomingMessage, trustProxy: boolean): string {
+  const firstHeader = (name: string): string | undefined => {
+    const value = request.headers[name];
+    return value === undefined ? undefined : String(value).split(",")[0].trim();
+  };
+  const forwardedProtocol = trustProxy ? firstHeader("x-forwarded-proto") : undefined;
+  const protocol = forwardedProtocol ?? ("encrypted" in request.socket && request.socket.encrypted ? "https" : "http");
+  if (protocol !== "http" && protocol !== "https") throw new Error("不支持的下载协议");
+  const host = (trustProxy ? firstHeader("x-forwarded-host") : undefined) ?? request.headers.host ?? "localhost";
+  // Host 只能含主机与端口；不能让 URL 解析器把它当成路径、凭据或查询串。
+  if (!host || /[\s\\/@?#]/.test(host)) throw new Error("不合法的下载主机名");
+  const endpoint = new URL(`${protocol}://${host}`);
+  return endpoint.origin;
+}
 
 function sendJson(response: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);

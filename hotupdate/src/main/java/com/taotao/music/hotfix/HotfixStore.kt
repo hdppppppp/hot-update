@@ -1,6 +1,7 @@
 package com.taotao.music.hotfix
 
 import android.content.Context
+import android.content.SharedPreferences
 
 /**
  * 热修复的本地状态。
@@ -23,8 +24,10 @@ import android.content.Context
  * **界面上没有任何信息**：不知道是版本号不匹配、下载失败、校验不符，还是加载抛异常。
  * 真实发生过一次这样的排查，只能靠猜。所以每一步的结论都落盘，设置页直接读出来。
  */
-class HotfixStore(context: Context) {
-    private val preferences = context.getSharedPreferences("hotfix", Context.MODE_PRIVATE)
+class HotfixStore internal constructor(private val preferences: SharedPreferences) {
+    constructor(context: Context) : this(context.getSharedPreferences("hotfix", Context.MODE_PRIVATE))
+
+    internal data class InstalledPatch(val version: Int, val targetVersionCode: Long, val attempts: Int)
 
     /** 当前应生效的补丁版本，0 表示没有。 */
     fun patchVersion(): Int = preferences.getInt(KEY_VERSION, 0)
@@ -39,14 +42,44 @@ class HotfixStore(context: Context) {
      * 因此把尝试计数预置为 1 —— 万一它把当前进程搞崩，下次启动就能立刻回滚。
      */
     fun install(patchVersion: Int, targetVersionCode: Long, pendingAttempt: Boolean) {
-        preferences.edit()
-            .putInt(KEY_VERSION, patchVersion)
-            .putLong(KEY_TARGET, targetVersionCode)
-            .putInt(KEY_ATTEMPTS, if (pendingAttempt) 1 else 0)
-            .remove(KEY_FAILED)
-            .remove(KEY_FAILED_TARGET)
-            .remove(KEY_REASON)
-            .apply()
+        synchronized(stateLock) {
+            val previous = snapshot()
+            val committed = preferences.edit()
+                .putInt(KEY_VERSION, patchVersion)
+                .putLong(KEY_TARGET, targetVersionCode)
+                .putInt(KEY_ATTEMPTS, if (pendingAttempt) 1 else 0)
+                .remove(KEY_FAILED)
+                .remove(KEY_FAILED_TARGET)
+                .remove(KEY_REASON)
+                .commit()
+            if (!committed) {
+                // commit 失败仍会修改 SharedPreferences 的内存值，恢复它以免本进程
+                // 把一个从未加载的新补丁当成已安装；无论恢复是否落盘都拒绝执行新代码。
+                restore(previous)
+                error("无法持久化补丁状态，已取消加载")
+            }
+        }
+    }
+
+    /** 快照与安装共用一个锁，不能遗漏恰好在替换前完成的旧补丁确认。 */
+    internal fun stageReplacement(patchVersion: Int, targetVersionCode: Long): InstalledPatch = synchronized(stateLock) {
+        val previous = InstalledPatch(this.patchVersion(), this.targetVersionCode(), attempts())
+        install(patchVersion, targetVersionCode, pendingAttempt = true)
+        previous
+    }
+
+    /** 分发器恢复旧版本后同步恢复其启动状态，同时保留新补丁的失败记录。 */
+    internal fun restoreAfterFailedReplacement(previous: InstalledPatch, failedVersion: Int, failedTarget: Long) {
+        synchronized(stateLock) {
+            check(patchVersion() == 0 && failedPatchVersion(failedTarget) == failedVersion) {
+                "补丁状态已变化，不能恢复过期的补丁快照"
+            }
+            check(preferences.edit()
+                .putInt(KEY_VERSION, previous.version)
+                .putLong(KEY_TARGET, previous.targetVersionCode)
+                .putInt(KEY_ATTEMPTS, previous.attempts)
+                .commit()) { "无法持久化上一个补丁的恢复状态" }
+        }
     }
 
     /** 加载尝试次数。启动时不为 0 就说明上次没能平稳跑起来。 */
@@ -54,13 +87,24 @@ class HotfixStore(context: Context) {
 
     /** 必须在真正加载**之前**调用并同步写盘，否则加载即崩时这条记录会丢。 */
     fun beginAttempt() {
-        preferences.edit().putInt(KEY_ATTEMPTS, attempts() + 1).commit()
+        synchronized(stateLock) {
+            val previous = attempts()
+            if (!preferences.edit().putInt(KEY_ATTEMPTS, previous + 1).commit()) {
+                preferences.edit().putInt(KEY_ATTEMPTS, previous).commit()
+                error("无法持久化补丁加载标记，已取消加载")
+            }
+        }
     }
 
     /** 应用已平稳运行，确认补丁可用。 */
-    fun confirm() {
-        if (attempts() == 0) return
-        preferences.edit().putInt(KEY_ATTEMPTS, 0).apply()
+    fun confirm() = synchronized(stateLock) { confirm(patchVersion()) }
+
+    /** 只确认被实际观察过的版本；旧补丁的延迟确认不能清掉新补丁的保护标记。 */
+    fun confirm(patchVersion: Int) {
+        synchronized(stateLock) {
+            if (patchVersion <= 0 || patchVersion != this.patchVersion() || attempts() == 0) return
+            preferences.edit().putInt(KEY_ATTEMPTS, 0).apply()
+        }
     }
 
     /**
@@ -76,16 +120,18 @@ class HotfixStore(context: Context) {
      * 表现成"新版本装上了但补丁永远装不上，必须手动清一次失败记录"。
      */
     fun disable(patchVersion: Int, reason: String) {
-        // 先取出来：同一次编辑里 KEY_TARGET 会被删掉。
-        val failedTarget = targetVersionCode()
-        preferences.edit()
-            .remove(KEY_VERSION)
-            .remove(KEY_TARGET)
-            .putInt(KEY_ATTEMPTS, 0)
-            .putInt(KEY_FAILED, patchVersion)
-            .putLong(KEY_FAILED_TARGET, failedTarget)
-            .putString(KEY_REASON, reason)
-            .apply()
+        synchronized(stateLock) {
+            // 先取出来：同一次编辑里 KEY_TARGET 会被删掉。
+            val failedTarget = targetVersionCode()
+            preferences.edit()
+                .remove(KEY_VERSION)
+                .remove(KEY_TARGET)
+                .putInt(KEY_ATTEMPTS, 0)
+                .putInt(KEY_FAILED, patchVersion)
+                .putLong(KEY_FAILED_TARGET, failedTarget)
+                .putString(KEY_REASON, reason)
+                .apply()
+        }
     }
 
     /**
@@ -137,9 +183,41 @@ class HotfixStore(context: Context) {
     }
 
     /** 换账号或宿主升级后清空，避免旧状态影响判断。 */
-    fun clear() = preferences.edit().clear().apply()
+    fun clear() = synchronized(stateLock) { preferences.edit().clear().apply() }
+
+    private data class PatchState(
+        val version: Int,
+        val target: Long,
+        val attempts: Int,
+        val failed: Int,
+        val failedTarget: Long,
+        val reason: String?,
+    )
+
+    private fun snapshot() = PatchState(
+        patchVersion(),
+        targetVersionCode(),
+        attempts(),
+        preferences.getInt(KEY_FAILED, 0),
+        preferences.getLong(KEY_FAILED_TARGET, 0L),
+        failureReason(),
+    )
+
+    private fun restore(state: PatchState) {
+        preferences.edit()
+            .putInt(KEY_VERSION, state.version)
+            .putLong(KEY_TARGET, state.target)
+            .putInt(KEY_ATTEMPTS, state.attempts)
+            .putInt(KEY_FAILED, state.failed)
+            .putLong(KEY_FAILED_TARGET, state.failedTarget)
+            .putString(KEY_REASON, state.reason)
+            .commit()
+    }
 
     private companion object {
+        // HotfixLoader 与 HotfixInstaller 各有一个 Store 实例，实例锁无法保护它们之间
+        // 的「比较版本 -> 确认」与「替换版本 -> 标记待确认」操作。
+        val stateLock = Any()
         const val KEY_VERSION = "patch_version"
         const val KEY_TARGET = "target_version_code"
         const val KEY_ATTEMPTS = "load_attempts"

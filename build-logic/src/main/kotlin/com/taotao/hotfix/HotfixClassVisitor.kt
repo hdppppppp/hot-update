@@ -116,18 +116,19 @@ private class DispatchInserter(
         val isStatic = access and Opcodes.ACC_STATIC != 0
         val skip = org.objectweb.asm.Label()
 
-        // if ($$patchDispatcher == null) goto skip
+        // 每次调用只读取一次 volatile 字段。加载器可以并发替换/撤销补丁，当前调用
+        // 必须让 isSupport 与 dispatch 使用同一个实例，避免撤销后 NPE 或跨版本分发。
         loadDispatcher()
+        mv.visitInsn(Opcodes.DUP)
         mv.visitJumpInsn(Opcodes.IFNULL, skip)
 
-        // if (!$$patchDispatcher.isSupport(key)) goto skip
-        loadDispatcher()
+        // 栈底保留本次调用的 dispatcher；isSupport 消耗复制的引用。
+        mv.visitInsn(Opcodes.DUP)
         mv.visitLdcInsn(methodKey)
         mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, DISPATCHER_TYPE, "isSupport", "(Ljava/lang/String;)Z", true)
         mv.visitJumpInsn(Opcodes.IFEQ, skip)
 
-        // return 拆箱($$patchDispatcher.dispatch(key, this, new Object[]{...}))
-        loadDispatcher()
+        // return 拆箱(dispatcher.dispatch(key, this, new Object[]{...}))
         mv.visitLdcInsn(methodKey)
         if (isStatic) mv.visitInsn(Opcodes.ACONST_NULL) else mv.visitVarInsn(Opcodes.ALOAD, 0)
         packArguments(isStatic)
@@ -141,6 +142,8 @@ private class DispatchInserter(
         emitReturn()
 
         mv.visitLabel(skip)
+        // null / 不支持分支都还保留着那一个引用，进入原方法体之前恢复空栈。
+        mv.visitInsn(Opcodes.POP)
     }
 
     private fun loadDispatcher() {

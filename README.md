@@ -42,12 +42,17 @@ dependencies {
 
 ```kotlin
 class MyApp : Application() {
+    lateinit var hotUpdate: HotUpdateSession
+        private set
+    var startupPatchVersion: Int = 0
+        private set
+
     override fun onCreate() {
         super.onCreate()
         // ① 尽早加载已安装补丁，返回本次生效的补丁版本
-        val active = HotUpdate.installPatches(this)
+        startupPatchVersion = HotUpdate.installPatches(this)
         // ② 创建管理器并检查更新
-        hotUpdate = HotUpdate.create(this, MyUpdateHost(this), initialPatchVersion = active)
+        hotUpdate = HotUpdate.create(this, MyUpdateHost(this), initialPatchVersion = startupPatchVersion)
         hotUpdate.launchCheck()
     }
 }
@@ -56,6 +61,9 @@ class MyApp : Application() {
 `hotupdate` 依赖 Compose runtime 与 coroutines，宿主 `compileSdk` 需 37。
 `UpdateHost`、FileProvider、权限与非 Compose 的 `StateFlow` 用法见
 [`hotupdate/README.md`](hotupdate/README.md)。
+首次接入必须完成其中的 Manifest / FileProvider 配置，并在应用平稳启动后调用
+`myApp.hotUpdate.updateManager.confirmPatch(myApp.startupPatchVersion)`（即使启动版本是 0 也需调用）。
+之后中途安装的新补丁由管理器分别等待稳定期后确认。
 
 ### Android：使用编译期插桩（热修宿主自己的代码）
 
@@ -94,6 +102,9 @@ hotfix {
 }
 ```
 
+插件会按白名单自动生成 R8 keep 规则；业务代码位于其他 Android library 模块时，
+也要在对应模块应用插件。规则必须随基线 APK 一起构建。
+
 再按 `autopatch` 的流程生成补丁，或用 `patch/` 示例打包。
 不需要插桩时，上面的插件与 `hotfix { }` 配置可以完全省略。
 
@@ -131,6 +142,9 @@ npm start -- --port 4730 --token <管理令牌> --data ./data
 
 # 示例补丁（先确保 :hotupdate 已编译）
 .\gradlew.bat :patch:buildPatch -PpatchVersion=1
+
+# 打包 autopatch --out 生成的 class，替代仓库自带示例
+.\gradlew.bat :patch:buildPatch -PpatchClasses="path/to/autopatch-out" -PpatchVersion=2
 
 # 补丁生成器（独立工程）
 .\gradlew.bat -p autopatch test

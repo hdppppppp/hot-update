@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import dalvik.system.DexClassLoader
 import java.io.File
+import java.lang.reflect.Field
+import java.lang.reflect.Modifier
 
 /**
  * 加载补丁并把分发器挂到目标类上。
@@ -19,6 +21,7 @@ import java.io.File
  */
 object HotfixLoader {
     private const val TAG = "Hotfix"
+    private val bindings = PatchBindings()
 
     /**
      * 插桩阶段在每个可热修类里注入的静态字段名。
@@ -119,27 +122,27 @@ object HotfixLoader {
             .newInstance() as PatchEntry
         val dispatcher = entry.dispatcher()
 
-        var applied = 0
-        for (target in entry.targets()) {
+        val targets = entry.targets().distinct().map { target ->
             // 目标类用**宿主**的加载器取：要改的是宿主那份类的静态字段。
-            val hostClass = runCatching { context.classLoader.loadClass(target) }.getOrNull()
-            if (hostClass == null) {
-                Log.w(TAG, "补丁声明的目标类不存在：$target")
-                continue
+            val hostClass = context.classLoader.loadClass(target)
+            val field = hostClass.getDeclaredField(DISPATCHER_FIELD)
+            check(Modifier.isStatic(field.modifiers) && !Modifier.isFinal(field.modifiers)) {
+                "目标类的补丁字段必须是可写静态字段：$target"
             }
-            val field = runCatching { hostClass.getDeclaredField(DISPATCHER_FIELD) }.getOrNull()
-            if (field == null) {
-                // 插桩没覆盖到这个类。补丁生成阶段应该拦住，运行时再报一次便于定位。
-                Log.w(TAG, "目标类未插桩，跳过：$target")
-                continue
-            }
+            check(field.type == PatchDispatcher::class.java) { "目标类的补丁字段类型不匹配：$target" }
             field.isAccessible = true
-            // 字段在插桩侧声明为 volatile：对 volatile 字段的反射写保有 volatile 语义，
-            // 与插桩读端（GETSTATIC）之间建立 happens-before，写入后各线程立即可见补丁。
-            field.set(null, dispatcher)
-            applied++
+            FieldSlot(field)
         }
-        check(applied > 0) { "补丁没有命中任何目标类" }
+        // 不允许忽略缺失或未插桩的目标：多类补丁少生效一个就可能破坏行为约定。
+        // 验证和静态初始化全部成功后替换；失败则恢复之前每个目标的分发器。
+        bindings.replace(targets, dispatcher)
+    }
+
+    internal data class FieldSlot(val field: Field) : PatchBindings.Slot {
+        override fun read(): PatchDispatcher? = field.get(null) as PatchDispatcher?
+
+        // 字段在插桩侧声明为 volatile，反射写入仍保有 volatile 的线程可见性。
+        override fun write(dispatcher: PatchDispatcher?) = field.set(null, dispatcher)
     }
 
     /** 补丁文件位置。按版本号分文件，回滚时直接删掉对应那个。 */

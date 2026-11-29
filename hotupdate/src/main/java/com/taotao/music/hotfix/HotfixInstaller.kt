@@ -31,14 +31,18 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
      * @param installedVersionCode 本机 versionCode，必须与补丁的目标版本严格相等。
      * @param activePatchVersion 本次启动已生效的补丁版本，用于跳过重复下载。
      */
-    fun install(patch: AvailablePatch, installedVersionCode: Long, activePatchVersion: Int): Boolean {
+    fun install(patch: AvailablePatch, installedVersionCode: Long, activePatchVersion: Int): Boolean =
+        synchronized(installationLock) { installLocked(patch, installedVersionCode, activePatchVersion) }
+
+    private fun installLocked(patch: AvailablePatch, installedVersionCode: Long, activePatchVersion: Int): Boolean {
         if (patch.targetVersionCode != installedVersionCode) {
             val message = "补丁 ${patch.patchVersion} 是给版本 ${patch.targetVersionCode} 的，本机是 $installedVersionCode，不适用"
             Log.i(TAG, message)
             store.note(message)
             return false
         }
-        if (patch.patchVersion <= activePatchVersion) {
+        val storedVersion = if (store.targetVersionCode() == installedVersionCode) store.patchVersion() else 0
+        if (patch.patchVersion <= maxOf(activePatchVersion, storedVersion)) {
             store.note("补丁 ${patch.patchVersion} 已经在生效中，无需重复安装")
             return false
         }
@@ -62,7 +66,7 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
         try {
             download(patch.url, temporary)
             val actual = sha256Of(temporary)
-            if (actual != patch.sha256) {
+            if (!actual.equals(patch.sha256.trim(), ignoreCase = true)) {
                 val message = "补丁 ${patch.patchVersion} 校验不一致，期望 ${patch.sha256.take(12)}… 实际 ${actual.take(12)}…"
                 Log.w(TAG, message)
                 store.note(message)
@@ -96,8 +100,22 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
 
         // 先记状态再加载：pendingAttempt 为真意味着"这次加载还没被确认"，
         // 万一它把当前进程搞崩，下次启动就会立刻回滚。
-        store.install(patch.patchVersion, patch.targetVersionCode, pendingAttempt = true)
+        val previous = try {
+            store.stageReplacement(patch.patchVersion, patch.targetVersionCode)
+        } catch (error: Exception) {
+            store.note("补丁 ${patch.patchVersion} 状态无法持久化，已取消加载：${error.message ?: error.javaClass.simpleName}")
+            target.delete()
+            return false
+        }
         val ok = HotfixLoader.applyNow(appContext, patch.patchVersion)
+        if (!ok) {
+            try {
+                store.restoreAfterFailedReplacement(previous, patch.patchVersion, patch.targetVersionCode)
+            } catch (error: Exception) {
+                store.note("补丁 ${patch.patchVersion} 加载失败，旧补丁状态恢复失败：${error.message ?: error.javaClass.simpleName}")
+                return false
+            }
+        }
         store.note(
             if (ok) "补丁 ${patch.patchVersion} 已加载生效"
             else "补丁 ${patch.patchVersion} 加载失败：${store.failureReason() ?: "原因未记录"}",
@@ -112,6 +130,9 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
      * 太早调等于把保护关掉。
      */
     fun confirm() = store.confirm()
+
+    /** 精确确认当前已经稳定运行的版本，避免旧版本的定时任务提前确认新补丁。 */
+    fun confirm(patchVersion: Int) = store.confirm(patchVersion)
 
     /** 当前状态快照，给设置页展示。 */
     fun diagnose(installedVersionCode: Long, activePatchVersion: Int) = HotfixDiagnostics(
@@ -139,11 +160,16 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
             readTimeout = 30_000
             setRequestProperty("User-Agent", userAgent)
         }
-        val code = connection.responseCode
-        check(code in 200..299) { "下载补丁失败：HTTP $code" }
-        // 补丁只有几 KB，不做断点续传，失败直接重下更简单也更不容易出错。
-        connection.inputStream.use { input -> target.outputStream().use { input.copyTo(it) } }
-        check(target.length() > 0L) { "补丁内容为空" }
+        try {
+            val code = connection.responseCode
+            check(code in 200..299) { "下载补丁失败：HTTP $code" }
+            // 补丁只有几 KB，不做断点续传，失败直接重下更简单也更不容易出错。
+            connection.inputStream.use { input -> target.outputStream().use { input.copyTo(it) } }
+            check(target.length() > 0L) { "补丁内容为空" }
+        } finally {
+            runCatching { connection.errorStream?.close() }
+            connection.disconnect()
+        }
     }
 
     private fun sha256Of(file: File): String {
@@ -161,5 +187,7 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
 
     private companion object {
         const val TAG = "Hotfix"
+        // 多个管理器/Installer 实例也不能并发写同一个 .part 文件或相互覆盖失败恢复。
+        val installationLock = Any()
     }
 }

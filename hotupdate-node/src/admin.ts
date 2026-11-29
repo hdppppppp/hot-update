@@ -10,8 +10,11 @@ import { readFile } from "node:fs/promises";
  */
 export class HotUpdateAdmin {
   private token: string | null = null;
+  private readonly endpoint: string;
 
-  constructor(private readonly endpoint: string) {}
+  constructor(endpoint: string) {
+    this.endpoint = endpoint.replace(/\/+$/, "");
+  }
 
   /** 密码登录；账号开了 2FA 时传 `totpCode`（用 `totp(secret)` 生成）。 */
   async login(username: string, password: string, totpCode?: string): Promise<void> {
@@ -191,9 +194,9 @@ export class HotUpdateAdmin {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
     const response = await fetch(`${this.endpoint}${path}`, { method, headers, body: new Uint8Array(body) });
-    if (response.status === 401) throw new AdminAuthError("管理员会话已过期，请重新登录");
-    if (!response.ok) {
-      const payload = (await response.json().catch(() => ({}))) as { message?: string };
+    const payload = (await response.json().catch(() => ({}))) as { code?: number; message?: string };
+    if (response.status === 401) throw new AdminAuthError(payload.message || "管理员会话已过期，请重新登录");
+    if (!response.ok || (payload.code !== undefined && payload.code !== 0)) {
       throw new Error(`${method} ${path} 失败：HTTP ${response.status} ${payload.message ?? ""}`.trimEnd());
     }
   }

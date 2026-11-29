@@ -119,6 +119,39 @@ const server = createHotUpdateServer({ port: 4730, adminToken: process.env.TOKEN
 await server.listen();
 ```
 
+Android 外网部署应配置 HTTPS 下载基址，避免 HTTPS 反代后的内部 HTTP 服务下发明文补丁地址：
+
+```powershell
+npm start -- --port 4730 --token <你的管理令牌> --data ./data --persist ./data/state.json --public-endpoint https://updates.example.com
+```
+
+```ts
+const server = createHotUpdateServer({
+  port: 4730,
+  adminToken: process.env.TOKEN!,
+  publicEndpoint: "https://updates.example.com", // APK / 补丁下载 URL 的固定外网基址
+});
+await server.listen();
+
+// 自建服务使用静态令牌，直接 withToken，无需密码登录或 2FA。
+const admin = new HotUpdateAdmin("https://updates.example.com").withToken(process.env.TOKEN!);
+await admin.publishRelease({ apkPath: "./app.apk", versionCode: 72, versionName: "1.0.72" });
+await admin.editRelease({ versionCode: 72, releaseNote: "修复启动问题" });
+await admin.rollout("release", 72, 100);
+```
+
+下载基址按以下顺序选择：`publicEndpoint` → 显式启用 `trustProxy: true` 时的
+`X-Forwarded-Proto` / `X-Forwarded-Host` → 直连请求的协议与 `Host`。
+`publicEndpoint` 接受完整的 HTTP(S) 地址和可选路径前缀，例如 `https://example.com/updates`；
+禁止凭据、查询参数和片段，末尾斜杠自动移除。路径前缀由反代转发时移除。
+登记的 APK 外链保留原值，不受下载基址配置影响。
+
+`trustProxy` 默认关闭。若使用 `--trust-proxy`（或 `trustProxy: true`），应保证后端仅能由
+受信反代访问，并由反代覆盖这两个头；多个逗号分隔值取第一个外部地址。
+仅传 `X-Forwarded-Proto` 时主机取 `Host`；协议仅接受 `http` / `https`，非法头返回 400。
+固定外网域名优先使用 `--public-endpoint`，无需信任请求头。
+默认本地调试继续下发 HTTP 地址；Android 补丁加载器要求 HTTPS，正式分发须提供 HTTPS 外网基址。
+
 起来之后 `HotUpdateClient` / Kotlin `hotupdate` 模块的 `endpoint` 指过去即可：
 
 | 方法 | 路径 | 说明 |
@@ -126,13 +159,16 @@ await server.listen();
 | GET | `/api/v1/app/bootstrap` | 更新 + 补丁 + 远程配置（公开；灰度分桶与主服务端同算法） |
 | GET | `/api/v1/app/apk/:versionCode` | 整包下载（支持 Range 续传 / HEAD / ETag；登记了外链则 302 跳转） |
 | GET | `/api/v1/app/patch/:target/:version` | 补丁下载（同上） |
-| POST | `/api/v1/admin/releases`（查询参数元数据 + APK 字节体） | 上传登记 |
-| POST | `/api/v1/admin/releases/link` | 外链登记 |
-| POST | `/api/v1/admin/rollout` / `min-version` | 放量 / 抬强制下限 |
-| POST | `/api/v1/admin/patches`（查询参数元数据 + 补丁字节体） | 补丁上传登记（`rollout` 查询参数可同时放量） |
-| POST | `/api/v1/admin/patch-rollout` | 补丁放量 / 紧急下架（`enabled:false`） |
-| POST | `/api/v1/admin/config` | 远程配置（`value:null` 删除） |
-| GET | `/api/v1/admin/releases` / `patches` / `config` | 列表 |
+| POST | `/api/v1/app/admin/releases`（查询参数元数据 + APK 字节体） | 上传登记 |
+| POST | `/api/v1/app/admin/releases/link` | 外链登记 |
+| POST | `/api/v1/app/admin/releases/edit` | 编辑说明 / 外链；已上传本地 APK 可清空外链切回本地下载 |
+| POST | `/api/v1/app/admin/rollout` / `min-version` | 放量 / 抬强制下限 |
+| POST | `/api/v1/app/admin/patches`（查询参数元数据 + 补丁字节体） | 补丁上传登记（`rollout` 查询参数可同时放量） |
+| POST | `/api/v1/app/admin/patch-rollout` | 补丁放量 / 紧急下架（`enabled:false`） |
+| POST | `/api/v1/app/admin/config` | 远程配置（`value:null` 删除） |
+| GET | `/api/v1/app/admin/releases` / `patches` / `config` | 列表 |
+
+管理路径与 `HotUpdateAdmin`、主服务端保持一致；旧参考服务的 `/api/v1/admin/*` 路径作为别名继续可用。
 
 管理接口用静态 Bearer 令牌（不传 `--token` 则全部 401）；存储为内存 + 可选 JSON 快照
 （`--persist`），不依赖任何数据库。**定位是参考实现/开发替身**：多实例共享状态、
@@ -146,6 +182,8 @@ await server.listen();
 - `client.test.ts`：请求 URL/头/令牌、信封解析、HTTP 与业务错误抛错路径（fetch stub）。
 - `server.test.ts`：自建服务全链路 —— 登记→放量→bootstrap（含灰度与强制更新）、
   补丁下发判定（无整包才发 + 目标版本精确匹配）、字节上传→Range/HEAD/ETag/404、管理鉴权与配置读写删除。
+- `admin.test.ts`：真实 `HotUpdateAdmin` 对接参考服务，覆盖发布、编辑、放量、补丁、配置、鉴权与旧路由兼容，上传检查业务错误码。
+- `url-origin.test.ts`：APK / 补丁地址的 HTTPS 外网基址、受信反代、默认直连、非法地址及反代头校验。
 - `e2e.test.ts`：真实 HTTP 端到端 —— `HotUpdateClient` 起服务检查更新 → `downloadToFile` 带 sha256 校验落盘；
   校验失败清 .part；超时错误信息。
 

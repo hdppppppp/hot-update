@@ -1,6 +1,7 @@
 import { upload } from "./files.ts";
 import { bodyObject, fail, flag, httpsUrl, identifier, integer, json, sha256, text } from "./http.ts";
 import type { App, Config, Env, Patch, Release } from "./models.ts";
+import { manageGithub } from "./github.ts";
 
 export async function manageApps(request: Request, db: D1Database): Promise<Response> {
   if (request.method === "GET") {
@@ -23,6 +24,7 @@ export async function manageApps(request: Request, db: D1Database): Promise<Resp
 }
 
 export async function appAdmin(request: Request, env: Env, appId: string, path: string, url: URL): Promise<Response> {
+  if (path === "github") return manageGithub(request, env.DB, appId);
   if (request.method === "GET") {
     const channel = identifier(url.searchParams.get("channel") ?? "release", "channel");
     if (path === "policy") {

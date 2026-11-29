@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-export type IconName = "logo" | "releases" | "patches" | "config" | "apps" | "plus" | "refresh" | "logout" | "menu" | "close" | "arrowRight" | "upload" | "shield" | "sun" | "moon" | "monitor" | "chevronDown";
+export type IconName = "logo" | "releases" | "patches" | "config" | "apps" | "plus" | "refresh" | "logout" | "menu" | "close" | "arrowRight" | "upload" | "shield" | "sun" | "moon" | "monitor" | "chevronDown" | "github" | "copy" | "key";
 const shapes: Record<IconName, ReactNode> = {
   logo: <><path d="M12 3 3 8l9 5 9-5-9-5Z" /><path d="m3 12 9 5 9-5M3 16l9 5 9-5" /></>,
   releases: <><rect x="5" y="3" width="14" height="18" rx="2" /><path d="M9 7h6M9 11h6M9 15h3" /></>,
@@ -19,6 +19,9 @@ const shapes: Record<IconName, ReactNode> = {
   moon: <path d="M20.8 13a8.5 8.5 0 1 1-9.9-9.8A6.5 6.5 0 0 0 20.8 13Z" />,
   monitor: <><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8 21h8m-4-4v4" /></>,
   chevronDown: <path d="m6 9 6 6 6-6" />,
+  github: <><path d="M9 19c-4.3 1.3-4.3-2.2-6-2.5M15 22v-3.4c0-1 .1-1.6-.5-2.2 3.5-.4 7-1.7 7-7.5a5.8 5.8 0 0 0-1.6-4A5.4 5.4 0 0 0 19.7 1S18.4.6 15.3 2.5a14 14 0 0 0-7.6 0C4.6.6 3.3 1 3.3 1a5.4 5.4 0 0 0-.2 3.9 5.8 5.8 0 0 0-1.6 4c0 5.8 3.5 7.1 7 7.5-.5.5-.6 1.1-.5 2.2V22" /></>,
+  copy: <><rect x="8" y="8" width="12" height="13" rx="2" /><path d="M16 8V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h4" /></>,
+  key: <><circle cx="8" cy="8" r="5" /><path d="m11.5 11.5 9 9m-3-3 3-3m-6 0 3-3" /></>,
 };
 
 export function Icon({ name, className = "" }: { name: IconName; className?: string }) {

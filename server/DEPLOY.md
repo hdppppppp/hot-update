@@ -97,6 +97,113 @@ R2 bucket 保持私有，文件通过 Workers 路由下载；不要另开公开 
 外链必须使用 HTTPS 并填写完整 SHA-256，文件大小可按产物填写。外链文件由客户端下载并校验，Workers 不代理其字节。
 同一应用、渠道、版本（或基线与补丁号）的 SHA 不可替换，修改代码应增加版本号。
 
+## GitHub Release 自动同步
+
+同步为每个应用单独配置，只支持**公开 GitHub 仓库及公开 Release 资产**。服务读取 Release 中的清单，
+将资产的 GitHub 下载直链登记为整包 / 补丁，不下载到 R2 镜像。客户端按下发地址下载并校验 SHA-256。
+
+### 绑定应用和 Webhook
+
+1. 在网页后台选择应用，进入「GitHub 同步」，填写公开仓库 `owner/repo`。
+2. 设置至少 **32 字符**的随机 Webhook Secret；这是 GitHub 回调验签密钥，须与 GitHub 配置一致。
+3. 分别设置正式 Release 与预发布的目标渠道，并设置新记录的初始放量比例。默认 0%，同步后检查产物，再从版本 / 补丁页逐步放量。
+4. 在 GitHub 仓库进入 **Settings → Webhooks → Add webhook**，按下表填写并启用。
+
+| GitHub 设置 | 值 |
+| --- | --- |
+| Payload URL | `https://你的服务域名/api/v1/apps/你的appId/webhooks/github` |
+| Content type | `application/json` |
+| Secret | 与后台保存的 Webhook Secret 完全相同，至少 32 字符 |
+| Which events | `Let me select individual events`，只勾选 `Releases` |
+| Active | 启用 |
+
+仅处理 `release` 事件中的 **`action: published` 且 `draft: false`**；草稿编辑、删除等事件不发布更新。
+`prerelease: false` 使用配置的正式渠道，`prerelease: true` 使用预发布渠道。渠道与初始放量以后台绑定配置为准，清单不指定它们。
+多应用的绑定、密钥、渠道和同步日志独立；清单的 `appId` / `packageName` 必须匹配回调路径及应用登记信息。
+
+### Release 清单
+
+每次发布附带固定名称 **`hotupdate.json`** 的 Release 资产，结构如下。`release` 与 `patches` 至少提供一个；可同时发布整包和最多 20 个补丁。
+
+```json
+{
+  "schemaVersion": 1,
+  "appId": "my-app",
+  "packageName": "com.example.myapp",
+  "release": {
+    "asset": "app-release.apk",
+    "versionCode": 120,
+    "versionName": "1.2.0",
+    "minSdk": 24,
+    "releaseNote": "修复播放问题"
+  },
+  "patches": [
+    {
+      "asset": "patch-3.apk",
+      "targetVersionCode": 119,
+      "patchVersion": 3,
+      "note": "修复 119 基线的播放问题"
+    }
+  ]
+}
+```
+
+`asset` 必须精确引用**同一个 Release** 已上传资产的文件名，整包只接受 `.apk`，补丁接受 `.apk` / `.zip` / `.dex` / `.jar`。
+`versionCode`、`targetVersionCode` 为正整数，`patchVersion` 为 1–2147483647，同一基线内递增。
+补丁须针对所选应用的准确基线生成，只有与客户端已安装 `versionCode` 完全相等时才下发。
+
+整包的 `minSdk`、`sha256`、`releaseNote` 及补丁的 `sha256`、`note` 可省略。
+省略 `sha256` 时，从 GitHub 对应资产的 `digest`（`sha256:...`）读取；清单与 GitHub 均未提供 SHA-256 时拒绝同步。
+下文脚本总会计算并写入 SHA-256，不依赖 GitHub 是否提供摘要。服务不解析 APK Manifest，不用标签名推测版本号。
+
+### 在 Android 宿主 CI 生成并发布
+
+[github-manifest.py](./scripts/github-manifest.py)仅用 Python 标准库。可将脚本复制到宿主仓库；下面示例在本仓库的 `server` 目录执行，
+APK 与 AGP 元数据路径替换为宿主构建的真实路径：
+
+```powershell
+python scripts/github-manifest.py --app-id my-app --package-name com.example.myapp --apk ../android-host/app/build/outputs/apk/release/app-release.apk --output-metadata ../android-host/app/build/outputs/apk/release/output-metadata.json --output hotupdate.json
+```
+
+脚本按 `outputFile` 匹配选定 APK，优先精确路径，复制到发布目录时可匹配唯一同名项；多个匹配或没有匹配都会报错。
+读取所选 element 的实际 `versionCode` 与 `versionName`，存在 `applicationId` 时还会核对包名，避免使用构建后已自增的配置。
+`--output-metadata` 与手动 `--version-code` / `--version-name` 互斥。有明确版本信息且没有 AGP 元数据时，可以手动填写：
+
+```powershell
+python scripts/github-manifest.py --app-id my-app --package-name com.example.myapp --apk app-release.apk --version-code 120 --version-name 1.2.0 --min-sdk 24 --output hotupdate.json
+```
+
+补丁可单独生成；在整包命令后附加相同补丁参数，则生成同时包含整包和一个补丁的清单：
+
+```powershell
+python scripts/github-manifest.py --app-id my-app --package-name com.example.myapp --patch patch-3.apk --target-version-code 119 --patch-version 3 --output hotupdate.json
+```
+
+`--release-note` / `--patch-note` 可添加说明。脚本流式读取本地文件计算 SHA-256，清单中的 `asset` 使用文件名；
+上传时须保留同名文件。需要多个补丁时可自行组合 `patches` 数组并保留各文件摘要。
+
+先创建草稿，再上传清单及其**全部引用资产**，最后发布，确保 `published` 回调拿到完整 Release。
+下面以包含一个整包和一个补丁的清单为例，使用已完成 GitHub CLI 登录的宿主 CI：
+
+```powershell
+gh release create v1.2.0 --repo owner/android-host --draft --title v1.2.0 --notes "更新内容"
+gh release upload v1.2.0 hotupdate.json app-release.apk patch-3.apk --repo owner/android-host
+gh release edit v1.2.0 --repo owner/android-host --draft=false
+```
+
+预发布草稿在创建时加 `--prerelease`。此流程用于**实际 Android 宿主的 APK / 补丁发布**；本仓库 SDK 的 Release 工作流不负责宿主 APK。
+
+### 查看日志和重试
+
+在后台「GitHub 同步」查看该应用的成功 / 失败日志；失败时检查清单、包名、资产名称、SHA 和仓库可见性。
+也可到 GitHub 的 **Settings → Webhooks → 对应 Webhook → Recent Deliveries** 查看响应。
+网络或临时下载失败时，可选择该次 `published` 投递的 **Redeliver** 重试；不要重放草稿编辑事件。
+服务使用签名事件中携带的资产信息及摘要，重投不会读取后来新增的资产元信息。
+所有清单和文件须在草稿阶段上传完整；若原事件缺少清单 / 引用资产，或携带的元信息有误，须使用新的发布事件 / 新版本，或通过后台手动登记，补传资产后重投旧事件无法修复。
+
+重复事件不会新增相同版本，也不会覆盖管理员后来调整的灰度比例或启用 / 停用状态。
+同一应用、渠道、版本或补丁号对应的文件 SHA 不可替换；文件改变时增加 `versionCode` / `patchVersion` 后发布新的 Release。
+
 ## Android 接入
 
 在宿主 `UpdateHost` 中设置服务地址与网页登记的应用 ID：
@@ -115,6 +222,7 @@ override val appId = "my-app"
 
 JSON 使用 `{ code, message, data }` 信封，`code=0` 表示成功；错误 HTTP 状态与 `code` 一致。
 管理接口需要 `Authorization: Bearer <ADMIN_TOKEN>`。除注册应用外，路径中的应用 ID 须先登记。
+GitHub Webhook 使用绑定的 Secret 验签，不携带 `ADMIN_TOKEN`。
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
@@ -124,6 +232,8 @@ JSON 使用 `{ code, message, data }` 信封，`code=0` 表示成功；错误 HT
 | GET | `/api/v1/apps/:appId/bootstrap` | 公开检查更新、补丁与配置 |
 | GET / HEAD | `/api/v1/apps/:appId/apk/:versionCode` | R2 整包下载或外链 302 |
 | GET / HEAD | `/api/v1/apps/:appId/patch/:target/:patchVersion` | 补丁下载 |
+| POST | `/api/v1/apps/:appId/webhooks/github` | GitHub Release 事件接收，使用 Webhook Secret 验签 |
+| GET / POST | `/api/v1/apps/:appId/admin/github` | GitHub 仓库绑定、密钥、同步渠道、初始放量与最近投递结果 |
 | GET | `/api/v1/apps/:appId/admin/policy` | 渠道的 `minSupportedVersionCode` / `configVersion` |
 | GET / POST | `/api/v1/apps/:appId/admin/releases` | 版本列表 / 上传 APK |
 | POST | `/api/v1/apps/:appId/admin/releases/link` | 登记 APK 外链 |

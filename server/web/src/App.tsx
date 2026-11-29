@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { App as AntApp, Alert, Button, ConfigProvider, Empty, Form, Input, InputNumber, Modal, Progress, Segmented, Select, Space, Table, Tag, Upload, theme as antdTheme } from "antd";
+import { App as AntApp, Alert, Button, ConfigProvider, Empty, Form, Input, InputNumber, Modal, Progress, Segmented, Select, Space, Switch, Table, Tag, Upload, theme as antdTheme } from "antd";
 import type { TableColumnsType } from "antd";
 import zhCN from "antd/locale/zh_CN";
 import { ApiError, checksum, https, request, upload } from "./api";
@@ -14,7 +14,7 @@ type Patch = { id: number; target_version_code: number; patch_version: number; p
 type Config = { key: string; value: string; min_version_code: number | null; max_version_code: number | null };
 type Policy = { minSupportedVersionCode: number; configVersion: number };
 type Scope = { appId: string; channel: string; token: string; name: string };
-type View = "releases" | "patches" | "config" | "apps";
+type View = "releases" | "patches" | "config" | "apps" | "github";
 type Editor = { scope: Scope } & (
   { kind: "app"; record?: Application } | { kind: "publication"; patch: boolean } | { kind: "edit-release"; record: Release } |
   { kind: "rollout" | "toggle"; record: Release | Patch; patch: boolean } | { kind: "config"; record?: Config } | { kind: "delete-config"; record: Config }
@@ -26,6 +26,7 @@ const views: Record<View, { title: string; description: string; action: string; 
   patches: { title: "热修补丁", description: "为指定整包版本发布补丁并控制下发范围。", action: "发布补丁", icon: "patches" },
   config: { title: "远程配置", description: "管理配置内容及其适用的客户端版本范围。", action: "新增配置", icon: "config" },
   apps: { title: "应用管理", description: "注册应用，管理名称与独立的发布空间。", action: "注册应用", icon: "apps" },
+  github: { title: "GitHub 同步", description: "接收 GitHub Release 事件，自动登记整包和补丁资产。", action: "保存配置", icon: "github" },
 };
 const appPath = (scope: Scope, suffix: string) => `/api/v1/apps/${encodeURIComponent(scope.appId)}/admin/${suffix}`;
 const sameScope = (a: Scope, b: Scope) => a.token === b.token && a.appId === b.appId && a.channel === b.channel;
@@ -42,6 +43,137 @@ export default function App() {
 
 function ThemeControl({ value, onChange }: { value: ThemePreference; onChange: (value: ThemePreference) => void }) {
   return <div className="theme-control"><Select<ThemePreference> aria-label="颜色主题" className="theme-select" value={value} onChange={onChange} prefix={<Icon name={value === "system" ? "monitor" : value === "dark" ? "moon" : "sun"} />} suffixIcon={<Icon name="chevronDown" />} options={[{ value: "light", label: "浅色" }, { value: "dark", label: "深色" }, { value: "system", label: "跟随系统" }]} /></div>;
+}
+
+type GithubDelivery = { deliveryId: string; releaseTag: string; status: "synced" | "failed"; message: string; createdAt: number };
+type GithubConfig = { repository: string; enabled: boolean; releaseChannel: string; prereleaseChannel: string; rollout: number; hasSecret: boolean; webhookPath: string; deliveries: GithubDelivery[] };
+type GithubValues = Pick<GithubConfig, "repository" | "enabled" | "releaseChannel" | "prereleaseChannel" | "rollout"> & { secret?: string };
+
+function GithubChannelSelect({ value, onChange, "aria-label": label }: { value?: string; onChange?: (value: string) => void; "aria-label": string }) {
+  const [search, setSearch] = useState("");
+  const channels = Array.from(new Set(["release", "beta", ...(value ? [value] : []), ...(identifier.test(search) ? [search] : [])]));
+  return <Select aria-label={label} value={value} showSearch searchValue={search} onSearch={setSearch} optionFilterProp="label" suffixIcon={<Icon name="chevronDown" />} options={channels.map((channel) => ({ value: channel, label: channel }))} onOpenChange={(open) => { if (!open) setSearch(""); }} onChange={(channel: string) => { setSearch(""); onChange?.(channel); }} notFoundContent="输入合法渠道名称后选择" />;
+}
+
+function GithubSettings({ app, token, onUnauthorized }: { app: Application; token: string; onUnauthorized: (expected: string) => void }) {
+  const { message } = AntApp.useApp();
+  const [form] = Form.useForm<GithubValues>();
+  const [data, setData] = useState<GithubConfig | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const generation = useRef(0);
+  const controller = useRef<AbortController | null>(null);
+  const savingRef = useRef(false);
+  const active = useRef({ appId: app.app_id, token });
+  active.current = { appId: app.app_id, token };
+  const secret = Form.useWatch("secret", form) as string | undefined;
+  const path = `/api/v1/apps/${encodeURIComponent(app.app_id)}/admin/github`;
+
+  const reload = useCallback(async () => {
+    controller.current?.abort();
+    const abort = new AbortController(); controller.current = abort;
+    const current = ++generation.current;
+    const expected = { appId: app.app_id, token };
+    const isCurrent = () => current === generation.current && expected.appId === active.current.appId && expected.token === active.current.token;
+    setLoading(true); setError("");
+    try {
+      const next = await request<GithubConfig>(token, path, { signal: abort.signal });
+      if (!isCurrent()) return;
+      setData(next);
+      form.setFieldsValue({ repository: next.repository, enabled: next.enabled, releaseChannel: next.releaseChannel, prereleaseChannel: next.prereleaseChannel, rollout: next.rollout, secret: "" });
+    } catch (failure) {
+      if (!isCurrent() || abort.signal.aborted) return;
+      if (failure instanceof ApiError && failure.status === 401) onUnauthorized(expected.token);
+      else setError(errorText(failure));
+    } finally { if (isCurrent()) setLoading(false); }
+  }, [app.app_id, token, path, form, onUnauthorized]);
+
+  useEffect(() => {
+    void reload();
+    return () => { generation.current++; controller.current?.abort(); };
+  }, [reload]);
+
+  const save = async (values: GithubValues) => {
+    if (savingRef.current || loading || !data) return;
+    savingRef.current = true; setSaving(true); setError("");
+    controller.current?.abort();
+    const abort = new AbortController(); controller.current = abort;
+    const current = ++generation.current;
+    const expected = { appId: app.app_id, token };
+    const isCurrent = () => current === generation.current && expected.appId === active.current.appId && expected.token === active.current.token;
+    try {
+      const body: GithubValues = { repository: values.repository.trim(), enabled: values.enabled, releaseChannel: values.releaseChannel, prereleaseChannel: values.prereleaseChannel, rollout: values.rollout, ...(values.secret ? { secret: values.secret } : {}) };
+      const next = await request<GithubConfig>(token, path, { body, signal: abort.signal });
+      if (!isCurrent()) return;
+      setData(next);
+      form.setFieldsValue({ repository: next.repository, enabled: next.enabled, releaseChannel: next.releaseChannel, prereleaseChannel: next.prereleaseChannel, rollout: next.rollout, secret: "" });
+      void message.success("GitHub 同步配置已保存");
+    } catch (failure) {
+      if (!isCurrent() || abort.signal.aborted) return;
+      if (failure instanceof ApiError && failure.status === 401) onUnauthorized(expected.token);
+      else setError(errorText(failure));
+    } finally { if (isCurrent()) { savingRef.current = false; setSaving(false); } }
+  };
+
+  const copy = async (value: string, label: string) => {
+    try { await navigator.clipboard.writeText(value); void message.success(`${label}已复制`); }
+    catch { void message.error("复制失败，请选中内容后手动复制。"); }
+  };
+  const generateSecret = () => {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    form.setFieldsValue({ secret: Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("") });
+    void message.info("已生成新密钥，请先复制到 GitHub 的 Secret，再保存配置。");
+  };
+  let webhookUrl = "";
+  try { if (data?.webhookPath) webhookUrl = new URL(data.webhookPath, location.origin).href; } catch { /* 等待有效配置 */ }
+  const manifest = JSON.stringify({ schemaVersion: 1, appId: app.app_id, packageName: app.package_name, release: { asset: "app.apk", versionCode: 100, versionName: "1.0.0", minSdk: 24, releaseNote: "本次更新说明" }, patches: [{ asset: "patch.apk", targetVersionCode: 99, patchVersion: 1, note: "修复说明" }] }, null, 2);
+  const columns: TableColumnsType<GithubDelivery> = [
+    { title: "Release", dataIndex: "releaseTag", width: 140, render: (value: string) => <strong>{value || "—"}</strong> },
+    { title: "结果", dataIndex: "status", width: 100, render: (value: GithubDelivery["status"]) => <Tag color={value === "synced" ? "success" : "error"}>{value === "synced" ? "已同步" : "失败"}</Tag> },
+    { title: "说明", dataIndex: "message", render: (value: string) => <div className="github-delivery-message">{value || "—"}</div> },
+    { title: "时间", dataIndex: "createdAt", width: 145, render: (value: number) => dateText(value) },
+    { title: "投递 ID", dataIndex: "deliveryId", width: 220, render: (value: string) => <span className="github-delivery-id" title={value}>{value}</span> },
+  ];
+
+  return <div className="github-page">
+    {error && <Alert type="error" showIcon title="GitHub 配置操作失败" description={error} />}
+    <div className="github-layout">
+      <section className="panel github-config"><div className="panel-head"><div><h2 className="panel-title">同步配置</h2><p className="panel-subtitle">此配置属于当前应用，独立于页面所选渠道。</p></div><Button icon={<Icon name="refresh" />} loading={loading} disabled={saving} onClick={() => void reload()}>刷新</Button></div>
+        <div className="github-panel-body">
+          <div className="github-status"><Tag color={data?.enabled ? "processing" : "default"}>{data?.enabled ? "同步已开启" : "同步未开启"}</Tag><span>{data?.hasSecret ? "已配置 Webhook 密钥" : "尚未配置 Webhook 密钥"}</span></div>
+          <Form form={form} layout="vertical" requiredMark={false} onFinish={save} disabled={loading || saving || !data} initialValues={{ repository: "", enabled: false, releaseChannel: "release", prereleaseChannel: "beta", rollout: 0, secret: "" }}>
+            <Form.Item name="repository" label="GitHub 仓库" rules={[{ required: true, pattern: /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/, max: 140, message: "请输入 owner/repo 格式的仓库名称" }]} extra="仅支持公开仓库，例如 example/my-app。"><Input aria-label="GitHub 仓库" placeholder="owner/repo" maxLength={140} /></Form.Item>
+            <Form.Item name="enabled" label="自动同步" valuePropName="checked" extra="开启后接收该仓库的 Release 事件，按下方渠道和放量比例登记资产。"><Switch aria-label="自动同步" checkedChildren="开启" unCheckedChildren="关闭" /></Form.Item>
+            <div className="form-grid two">
+              <Form.Item name="releaseChannel" label="正式版渠道" rules={[{ required: true, pattern: identifier, message: "请输入合法的渠道标识" }]}><GithubChannelSelect aria-label="正式版渠道" /></Form.Item>
+              <Form.Item name="prereleaseChannel" label="预发布渠道" rules={[{ required: true, pattern: identifier, message: "请输入合法的渠道标识" }]}><GithubChannelSelect aria-label="预发布渠道" /></Form.Item>
+            </div>
+            <Form.Item name="rollout" label="初始放量（%）" rules={[integerRule(0, 100)]} extra="新同步的整包或补丁使用此比例；建议先设为 0，再到发布页面逐步放量。"><InputNumber aria-label="GitHub 初始放量" min={0} max={100} precision={0} /></Form.Item>
+            <Form.Item label="Webhook 密钥" extra={data?.hasSecret ? "原密钥不回显。留空保留原密钥，输入新值则替换；保存前请复制到 GitHub 的 Secret。" : "首次配置须设置 32–256 字符且无首尾空白的密钥，并填入 GitHub 的 Secret。"}>
+              <div className="github-input-row"><Form.Item name="secret" noStyle rules={[{ validator: (_: unknown, value: string | undefined) => !value && data?.hasSecret || value && value.length >= 32 && value.length <= 256 && value.trim() === value ? Promise.resolve() : Promise.reject(new Error("请设置 32–256 字符的密钥，且不能包含首尾空白")) }]}><Input.Password aria-label="Webhook 密钥" autoComplete="new-password" maxLength={256} placeholder={data?.hasSecret ? "留空保留原密钥" : "输入或生成随机密钥"} /></Form.Item><Button icon={<Icon name="key" />} onClick={generateSecret}>随机生成</Button></div>
+              <Button type="link" icon={<Icon name="copy" />} disabled={!secret || loading || saving} onClick={() => { if (secret) void copy(secret, "新密钥"); }}>复制新密钥</Button>
+            </Form.Item>
+            <div className="github-actions"><Button type="primary" htmlType="submit" loading={saving}>保存配置</Button></div>
+          </Form>
+          <div className="github-webhook"><label htmlFor="github-webhook-url">Webhook URL</label><div className="github-input-row github-url-row"><Input id="github-webhook-url" aria-label="Webhook URL" readOnly value={webhookUrl} placeholder={loading ? "正在加载…" : "加载配置后生成地址"} /><Button icon={<Icon name="copy" />} disabled={!webhookUrl} onClick={() => void copy(webhookUrl, "Webhook URL")}>复制地址</Button></div></div>
+          <p className="github-note">APK 与补丁使用 GitHub Release 资产直链，不会镜像到 R2。客户端直接从 GitHub 下载，请确认用户网络可访问。</p>
+        </div>
+      </section>
+      <section className="panel github-guide"><div className="panel-head"><h2 className="panel-title">接入步骤</h2></div><div className="github-panel-body">
+        <ol className="github-guide-list">
+          <li><strong>保存仓库与密钥</strong><p>填写公开仓库名称，生成或设置 Webhook 密钥，复制后保存配置。</p></li>
+          <li><strong>在 GitHub 添加 Webhook</strong><p>进入仓库 <code>Settings → Webhooks → Add webhook</code>，将上方地址填入 <code>Payload URL</code>，选择 <code>Content type: application/json</code>，将相同密钥填入 <code>Secret</code>。</p></li>
+          <li><strong>仅订阅 Releases 事件</strong><p>选择 <code>Let me select individual events</code>，仅勾选 <code>Releases</code>。服务使用 HMAC SHA-256 签名验证来源。</p></li>
+          <li><strong>上传清单并发布 Release</strong><p>将固定名称 <code>hotupdate.json</code> 与清单中引用的 APK / 补丁文件作为同一次 Release 的资产上传。正式 Release 与预发布分别写入配置的渠道。</p></li>
+        </ol>
+        <div className="github-code-header"><span>hotupdate.json 示例</span><Button size="small" icon={<Icon name="copy" />} onClick={() => void copy(manifest, "清单示例")}>复制示例</Button></div><pre className="github-code"><code>{manifest}</code></pre>
+        <p className="github-note"><code>schemaVersion</code> 固定为 1，<code>appId</code> 与 <code>packageName</code> 须匹配当前应用。<code>release</code> 和 <code>patches</code> 可按需保留，<code>asset</code> 须精确匹配资产文件名。</p>
+        <p className="github-note"><code>sha256</code> 可填 64 位十六进制校验值；省略时使用 GitHub 资产的 <code>digest</code>。整包还可设置 <code>minSdk</code>、<code>releaseNote</code>，补丁可设置 <code>note</code>。</p>
+      </div></section>
+    </div>
+    <section className="panel github-deliveries"><div className="panel-head"><div><h2 className="panel-title">最近同步结果</h2><p className="panel-subtitle">显示当前应用最近 10 次 Release 投递结果，刷新配置可更新记录。</p></div></div><Table<GithubDelivery> rowKey="deliveryId" columns={columns} dataSource={data?.deliveries.slice(0, 10) || []} loading={loading} pagination={false} scroll={{ x: 880 }} locale={{ emptyText: <Empty description="暂无同步记录，配置 Webhook 后发布一个 Release 即可开始同步。" /> }} /></section>
+  </div>;
 }
 
 function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> }) {
@@ -64,6 +196,7 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
     tokenRef.current = ""; scopeRef.current = { appId: "", channel: "release", token: "", name: "" }; appsRef.current = []; editorRef.current = null; busyRef.current = false;
     setToken(""); setApps([]); setAppId(""); setChannel("release"); setChannelInput(""); setReleases([]); setPatches([]); setConfigs([]); setPolicy({ minSupportedVersionCode: 0, configVersion: 0 }); setEditor(null); setBusy(false); setLoading(false); setLoadError(""); setLoginError(reason); setMobileOpen(false); message.destroy();
   }, [message]);
+  const githubUnauthorized = useCallback((expected: string) => { if (expected === tokenRef.current) logout("会话已失效，请重新输入管理令牌。"); }, [logout]);
   const auth = useCallback(async <T,>(path: string, options: { body?: unknown; signal?: AbortSignal } = {}, expected = tokenRef.current): Promise<T> => {
     try { return await request<T>(expected, path, options); }
     catch (error) { if (error instanceof ApiError && error.status === 401 && expected === tokenRef.current) logout("会话已失效，请重新输入管理令牌。"); throw error; }
@@ -248,19 +381,19 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
       <p className="sidebar-label">发布管理</p>
       <nav aria-label="发布管理">{(["releases", "patches", "config"] as View[]).map((key) => <Button key={key} type="text" className="nav-item" icon={<Icon name={views[key].icon} />} aria-current={view === key ? "page" : undefined} onClick={() => { setView(key); setMobileOpen(false); }}><span>{views[key].title}</span><span className="nav-count">{key === "releases" ? releases.length : key === "patches" ? patches.length : configs.length}</span></Button>)}</nav>
       <p className="sidebar-label nav-section-label">工作空间</p>
-      <nav aria-label="工作空间"><Button type="text" className="nav-item" icon={<Icon name="apps" />} aria-current={view === "apps" ? "page" : undefined} onClick={() => { setView("apps"); setMobileOpen(false); }}><span>应用管理</span><span className="nav-count">{apps.length}</span></Button></nav>
+      <nav aria-label="工作空间"><Button type="text" className="nav-item" icon={<Icon name="github" />} aria-current={view === "github" ? "page" : undefined} onClick={() => { setView("github"); setMobileOpen(false); }}><span>GitHub 同步</span></Button><Button type="text" className="nav-item" icon={<Icon name="apps" />} aria-current={view === "apps" ? "page" : undefined} onClick={() => { setView("apps"); setMobileOpen(false); }}><span>应用管理</span><span className="nav-count">{apps.length}</span></Button></nav>
       <div className="sidebar-bottom"><div className="sidebar-account"><span className="user-dot"><Icon name="shield" /></span><div><strong>管理员</strong><span>当前页面会话</span></div></div><Button type="text" block icon={<Icon name="logout" />} onClick={() => logout()}>退出登录</Button></div>
     </aside>
     <main className="workspace" inert={isMobile && mobileOpen}>
       <header className="topbar"><div className="breadcrumb"><Button type="text" className="mobile-menu" aria-label="展开导航" aria-controls="main-navigation" aria-expanded={mobileOpen} icon={<Icon name="menu" />} onClick={() => setMobileOpen(!mobileOpen)} /><span className="workspace-context">{currentApp?.name || "工作空间"}</span><span aria-hidden="true">/</span><strong>{info.title}</strong></div><div className="topbar-actions"><ThemeControl value={colorTheme.preference} onChange={colorTheme.select} /></div></header>
       <div className="content">
-        <section className="page-heading"><div className="page-copy"><h1>{info.title}</h1><p className="muted">{info.description}</p><div className="app-meta heading-context">{currentApp && view !== "apps" ? <><Tag>{channel}</Tag><span className="mono muted">{currentApp.package_name}</span></> : <span className="muted">共 {apps.length} 个应用</span>}</div></div><div className="page-actions"><Button icon={<Icon name="refresh" />} loading={loading || refreshing} onClick={() => void (view === "apps" ? refreshApps() : loadScope())}>刷新</Button><Button type="primary" icon={<Icon name="plus" />} onClick={primary} disabled={view !== "apps" && !appId}>{info.action}</Button></div></section>
-        {loadError && view !== "apps" && <Alert type="error" showIcon title="当前渠道加载失败" description={loadError} className="page-alert" />}
-        {view !== "apps" && appId && <>
+        <section className="page-heading"><div className="page-copy"><h1>{info.title}</h1><p className="muted">{info.description}</p><div className="app-meta heading-context">{currentApp && view !== "apps" ? <><Tag>{view === "github" ? "应用级配置" : channel}</Tag><span className="mono muted">{currentApp.package_name}</span></> : <span className="muted">共 {apps.length} 个应用</span>}</div></div>{view !== "github" && <div className="page-actions"><Button icon={<Icon name="refresh" />} loading={loading || refreshing} onClick={() => void (view === "apps" ? refreshApps() : loadScope())}>刷新</Button><Button type="primary" icon={<Icon name="plus" />} onClick={primary} disabled={view !== "apps" && !appId}>{info.action}</Button></div>}</section>
+        {loadError && view !== "apps" && view !== "github" && <Alert type="error" showIcon title="当前渠道加载失败" description={loadError} className="page-alert" />}
+        {view !== "apps" && view !== "github" && appId && <>
           <div className="toolbar"><div className="channel-controls"><label htmlFor="channel-select">发布渠道</label><Select id="channel-select" aria-label="发布渠道" className="channel-select" showSearch optionFilterProp="label" suffixIcon={<Icon name="chevronDown" />} value={channel} searchValue={channelInput} onSearch={setChannelInput} notFoundContent="输入 1–64 位小写字母、数字、点、下划线或连字符" options={Array.from(new Set([...knownChannels, channel, ...(identifier.test(channelInput) ? [channelInput] : [])])).map((value) => ({ value, label: value === "release" ? "release · 正式版" : value === "beta" ? "beta · 测试版" : value + (knownChannels.includes(value) || value === channel ? "" : " · 创建渠道") }))} onChange={(value: string) => { if (!identifier.test(value)) return; controller.current?.abort(); epoch.current++; scopeRef.current = { ...scopeRef.current, channel: value }; setKnownChannels((items) => items.includes(value) ? items : [...items, value]); setChannelInput(""); if (channel === value) void loadScope(); else setChannel(value); }} /><span className="hint">搜索可创建自定义渠道，渠道之间独立发布。</span></div></div>
           <section className="stats-grid" aria-label="当前应用与渠道概况">{[["整包版本", releases.length, "当前渠道的版本记录"], ["热修补丁", patches.length, "针对指定版本的修复"], ["强更下限", policy.minSupportedVersionCode || "未设置", "低于此版本将提示强制更新"], ["配置版本", policy.configVersion, "保存配置后自动递增"]].map(([title, value, note]) => <article className="stat-card" key={String(title)}><p className="stat-label">{title}</p><p className="stat-value">{loading || loadError ? "—" : value}</p><p className="stat-foot">{note}</p></article>)}</section>
         </>}
-        {view !== "apps" ? <>
+        {view === "github" ? currentApp ? <GithubSettings key={appId} app={currentApp} token={token} onUnauthorized={githubUnauthorized} /> : <section className="panel"><Empty description="请先注册应用，再配置 GitHub 同步。"><Button type="primary" onClick={() => openEditor({ kind: "app" } as Editor)}>注册应用</Button></Empty></section> : view !== "apps" ? <>
           <section className="panel"><div className="panel-head"><div><h2 className="panel-title">{view === "releases" ? "版本记录" : view === "patches" ? "补丁记录" : "配置项"} <Tag>{view === "releases" ? releases.length : view === "patches" ? patches.length : configs.length}</Tag></h2><p className="panel-subtitle">{view === "releases" ? "发布后可逐步调整放量比例。" : view === "patches" ? "补丁匹配目标版本，存在整包更新时优先整包。" : "配置按应用、渠道和客户端版本范围下发。"}</p></div><Tag>{view === "releases" ? "APK" : view === "patches" ? "补丁" : "键值配置"}</Tag></div>{view === "releases" ? <Table<Release> rowKey="id" columns={releaseColumns} dataSource={releases} loading={loading} pagination={{ pageSize: 10, hideOnSinglePage: true, showSizeChanger: false }} scroll={{ x: 980 }} locale={{ emptyText: tableEmpty }} /> : view === "patches" ? <Table<Patch> rowKey="id" columns={patchColumns} dataSource={patches} loading={loading} pagination={{ pageSize: 10, hideOnSinglePage: true }} scroll={{ x: 900 }} locale={{ emptyText: tableEmpty }} /> : <Table<Config> rowKey="key" columns={configColumns} dataSource={configs} loading={loading} pagination={{ pageSize: 10, hideOnSinglePage: true }} scroll={{ x: 760 }} locale={{ emptyText: tableEmpty }} />}</section>
           {view === "releases" && appId && <section className="policy-card"><div><h2>最低支持版本</h2><p className="muted">低于此版本的客户端收到强更提示。需先有满足下限的全量整包；0 表示取消。</p></div><Form form={policyForm} layout="inline" className="policy-form" onFinish={savePolicy} disabled={loading || Boolean(loadError) || policyBusy}><Form.Item name="versionCode" rules={[integerRule(0)]}><InputNumber aria-label="最低支持 versionCode" min={0} precision={0} placeholder="0 表示取消" /></Form.Item><Form.Item><Button htmlType="submit" loading={policyBusy}>保存下限</Button></Form.Item></Form></section>}
         </> : <section><div className="view-heading"><h2>所有应用 <Tag>{apps.length}</Tag></h2><p className="muted">每个应用独立管理版本、文件和配置。</p></div><div className="app-cards">{apps.length ? apps.map((app) => <article className="app-card" key={app.app_id}><div className="app-card-head"><div className="app-avatar" aria-hidden="true"><Icon name="apps" /></div><Tag color={app.app_id === appId ? "processing" : undefined}>{app.app_id === appId ? "当前应用" : "应用"}</Tag></div><h3>{app.name}</h3><p className="mono cell-secondary">{app.app_id}</p><p className="cell-secondary app-package">{app.package_name}</p><div className="app-card-actions"><Button size="small" icon={<Icon name="arrowRight" />} iconPlacement="end" onClick={() => { chooseApp(app.app_id); setView("releases"); }}>管理发布</Button><Button size="small" type="text" onClick={() => openEditor({ kind: "app", record: app } as Editor)}>修改名称</Button></div></article>) : empty("还没有应用", "注册应用名称、固定标识和 Android 包名，开始管理发布。", "注册应用")}</div></section>}

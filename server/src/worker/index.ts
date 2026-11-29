@@ -3,6 +3,7 @@ import { download } from "./files.ts";
 import { fail, HttpError, httpsUrl, identifier, integer, json, requireAdmin, text } from "./http.ts";
 import type { App, Config, Env, Patch, Release } from "./models.ts";
 import type { BootstrapData } from "./protocol.ts";
+import { githubWebhook } from "./github.ts";
 
 export type { Env } from "./models.ts";
 
@@ -40,6 +41,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   const app = await env.DB.prepare("SELECT * FROM apps WHERE app_id = ?").bind(appId).first<App>();
   if (!app) fail(404, "应用不存在");
   if (isAdmin) return appAdmin(request, env, appId, path.slice(6), url);
+  if (path === "webhooks/github") return githubWebhook(request, env.DB, app);
   const channel = identifier(url.searchParams.get("channel") ?? "release", "channel");
   if (request.method === "GET" && path === "bootstrap") return bootstrap(request, env, app, channel, url);
   if (request.method !== "GET" && request.method !== "HEAD") fail(405, "请求方法不支持");

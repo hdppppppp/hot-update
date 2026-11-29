@@ -315,3 +315,53 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--focus-ring); ou
   /* 弹层定位会同步读写 top/left，非零的全局 transition 会让测量读到旧坐标。 */
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0s !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
 }
+
+/* GitHub release synchronization settings. */
+.github-page { min-width: 0; color: var(--ink); font-size: 14px; line-height: 1.7; }
+.github-page > .ant-alert { margin-bottom: 24px; }
+.github-layout { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(300px, 1fr); align-items: start; gap: 24px; }
+.github-layout > .panel + .panel { margin-top: 0; }
+.github-config, .github-guide, .github-deliveries { min-width: 0; }
+.github-panel-body { min-width: 0; padding: 24px; }
+.github-config .ant-form-item { margin-bottom: 24px; }
+.github-config .ant-form-item-label > label, .github-config .ant-form-item-extra, .github-config .ant-form-item-explain, .github-config .ant-input, .github-config .ant-input-affix-wrapper, .github-config .ant-btn { font-size: 14px; }
+.github-config .ant-form-item-extra { margin-top: 8px; color: var(--muted); line-height: 1.7; }
+.github-input-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 10px; }
+.github-input-row > .ant-input, .github-input-row > .ant-input-affix-wrapper, .github-input-row > .ant-select { min-width: 0; width: 100%; }
+.github-input-row > .ant-btn { min-height: 38px; white-space: nowrap; }
+.github-url-row .ant-input { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 14px; }
+.github-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 24px; color: var(--ink-soft); font-size: 14px; }
+.github-status .ant-tag { margin: 0; font-size: 14px; }
+.github-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding-top: 6px; }
+.github-webhook { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--line); }
+.github-webhook > label { display: block; margin-bottom: 8px; color: var(--ink); font-weight: 500; }
+.github-note { margin-top: 16px; color: var(--muted); font-size: 14px; line-height: 1.8; overflow-wrap: anywhere; }
+.github-guide-list { margin: 0; padding-left: 22px; color: var(--ink-soft); font-size: 14px; line-height: 1.8; }
+.github-guide-list > li + li { margin-top: 18px; }
+.github-guide-list strong { color: var(--ink); font-weight: 600; }
+.github-guide-list p { margin-top: 5px; overflow-wrap: anywhere; }
+.github-guide-list code { padding: 2px 5px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-subtle); color: var(--ink); font-size: 14px; overflow-wrap: anywhere; }
+.github-code-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin: 24px 0 10px; color: var(--ink); font-size: 14px; font-weight: 600; }
+.github-code { max-width: 100%; max-height: 360px; margin: 0; padding: 16px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-subtle); color: var(--ink-soft); font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 14px; line-height: 1.75; tab-size: 2; white-space: pre; }
+.github-code code { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; }
+.github-deliveries { margin-top: 24px; }
+.github-deliveries .panel-head { flex-wrap: wrap; }
+.github-deliveries .ant-table-cell, .github-deliveries .cell-secondary, .github-deliveries .mono, .github-deliveries .ant-tag, .github-deliveries .ant-btn { font-size: 14px; }
+.github-deliveries .ant-table-cell { line-height: 1.7; }
+.github-delivery-id { display: block; max-width: 240px; overflow: hidden; color: var(--ink-soft); font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.github-delivery-message { max-width: 360px; color: var(--ink-soft); font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+@media (max-width: 1180px) {
+  .github-layout { grid-template-columns: minmax(0, 1fr); gap: 22px; }
+}
+@media (max-width: 760px) {
+  .github-panel-body { padding: 20px; }
+  .github-code { padding: 14px; }
+}
+@media (max-width: 520px) {
+  .github-panel-body { padding: 18px; }
+  .github-input-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .github-input-row > .ant-btn { width: 100%; }
+  .github-actions > .ant-btn { flex: 1; }
+  .github-deliveries .panel-head { align-items: flex-start; gap: 12px; }
+  .github-code-header > .ant-btn { flex-shrink: 0; }
+}

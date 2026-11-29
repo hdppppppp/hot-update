@@ -18,11 +18,36 @@ Android 客户端只调用公开检查和下载接口，不持有管理令牌。
 - 调整整包 / 补丁放量比例、启用或停用发布。
 - 查看并设置渠道的强制更新下限。
 - 查看、写入、删除远程配置，并设置适用版本范围。
+- 配置 GitHub Release 同步，将公开仓库的整包与补丁资产登记为下载外链，并查看同步日志。
 - 亮色、暗色及跟随系统主题；保存外观偏好，管理令牌仍只留在内存。
 
 每个应用固定使用独立 `appId`，格式为 `[a-z0-9][a-z0-9._-]{0,63}`。
 同一应用内部按 `channel` 区分正式版和测试版；不同应用可以使用相同版本号或补丁号。
 应用创建后，`appId` 与绑定包名不变，只能修改显示名称。
+
+## GitHub Release 自动同步
+
+在后台的「GitHub 同步」中，为当前应用绑定公开的 `owner/repo`，设置与 GitHub 一致的 Webhook Secret（至少 32 字符），
+选择正式 Release 和预发布各自进入的渠道，以及新记录的初始放量比例（默认 0%）。每个应用分别绑定，清单中的应用 ID 和包名须与后台登记一致。
+
+随后到 GitHub 仓库 **Settings → Webhooks → Add webhook**，将 Payload URL 设为
+`https://你的服务域名/api/v1/apps/你的appId/webhooks/github`，Content type 选择 `application/json`，
+填写相同 Secret，并选择 **Let me select individual events → Releases**。服务只处理 `published` 且非 draft 的 Release。
+
+每个 Release 须附带名为 `hotupdate.json` 的清单及其引用的 APK / 补丁资产。
+[清单生成脚本](./scripts/github-manifest.py)仅依赖 Python 标准库，可直接加入 Android 宿主 CI：
+
+```powershell
+python scripts/github-manifest.py --app-id my-app --package-name com.example.myapp --apk app/build/outputs/apk/release/app-release.apk --output-metadata app/build/outputs/apk/release/output-metadata.json --output hotupdate.json
+```
+
+脚本读取该次 AGP 输出中的实际版本号 / 版本名，并计算 SHA-256；补丁可单独登记或一起生成。
+将清单和文件全部上传到草稿 Release 后再发布，后台会记录成功或失败；网络等临时失败可在 GitHub 的 Recent Deliveries 中 **Redeliver** 重试。
+重投使用原事件携带的资产信息，发布后补传文件不会进入旧事件；清单缺失或元信息错误时须发起新的发布事件 / 新版本，或通过后台手动登记。
+重复事件不会覆盖已由管理员调整的灰度比例或停用状态。
+
+仅支持公开仓库及公开 Release 资产，登记 GitHub 下载直链，不将资产镜像到 R2。
+完整清单格式、补丁规则和上传示例见[部署指南中的 GitHub 同步](./DEPLOY.md#github-release-自动同步)。
 
 ## 本地启动
 
@@ -80,8 +105,10 @@ npm run dev:web
 | [tsconfig.web.json](./tsconfig.web.json) | React 前端的独立 TypeScript 配置 |
 | [src/worker/index.ts](./src/worker/index.ts) | Workers HTTP 入口 |
 | [src/worker/admin.ts](./src/worker/admin.ts) | 应用、版本、补丁、渠道策略与配置管理 |
+| [src/worker/github.ts](./src/worker/github.ts) | GitHub Webhook 验签、更新清单同步与投递记录 |
 | [src/worker/files.ts](./src/worker/files.ts) | R2 流式上传与条件 / 分段下载 |
 | [src/worker/protocol.ts](./src/worker/protocol.ts) | 客户端响应类型 |
+| [scripts/github-manifest.py](./scripts/github-manifest.py) | 从宿主 APK / 补丁生成 GitHub Release 发布清单 |
 | [test/worker/](./test/worker/) | Workers 本地集成测试 |
 | [migrations/](./migrations/) | D1 数据库迁移 |
 | [wrangler.jsonc](./wrangler.jsonc) | Workers、静态资源、D1 与 R2 配置 |

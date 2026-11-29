@@ -19,7 +19,7 @@ type Editor = { scope: Scope } & (
   { kind: "app"; record?: Application } | { kind: "publication"; patch: boolean } | { kind: "edit-release"; record: Release } |
   { kind: "rollout" | "toggle"; record: Release | Patch; patch: boolean } | { kind: "config"; record?: Config } | { kind: "delete-config"; record: Config }
 );
-type Values = { appId: string; name: string; packageName: string; versionCode: number; versionName: string; targetVersionCode: number; patchVersion: number; rollout: number; minSdk: number; url: string; sha256: string; size: number; note: string; apkUrl: string; percent: number; enabled: "true" | "false"; key: string; value: string; minVersionCode?: number | null; maxVersionCode?: number | null };
+type Values = { name: string; packageName: string; versionCode: number; versionName: string; targetVersionCode: number; patchVersion: number; rollout: number; minSdk: number; url: string; sha256: string; size: number; note: string; apkUrl: string; percent: number; enabled: "true" | "false"; key: string; value: string; minVersionCode?: number | null; maxVersionCode?: number | null };
 const identifier = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const views: Record<View, { title: string; description: string; action: string; icon: IconName }> = {
   releases: { title: "整包版本", description: "管理 APK 安装包、发布状态与灰度放量。", action: "发布版本", icon: "releases" },
@@ -275,7 +275,7 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
 
   function openEditor(next: Omit<Editor, "scope"> | Editor) {
     const item = { ...next, scope: { ...scopeRef.current } } as Editor; editorRef.current = item; setEditor(item); setFormError(""); form.resetFields();
-    if (item.kind === "app") form.setFieldsValue({ name: item.record?.name, appId: item.record?.app_id, packageName: item.record?.package_name });
+    if (item.kind === "app") form.setFieldsValue({ name: item.record?.name, packageName: item.record?.package_name });
     else if (item.kind === "publication") form.setFieldsValue({ rollout: 0, minSdk: 24, size: 0 });
     else if (item.kind === "edit-release") form.setFieldsValue({ note: item.record.release_note, apkUrl: item.record.apk_url });
     else if (item.kind === "rollout") form.setFieldsValue({ percent: item.record.rollout_percent, enabled: item.record.enabled ? "true" : "false" });
@@ -289,7 +289,11 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
     try {
       if (scope.token !== tokenRef.current) throw new Error("当前会话已结束。");
       if (item.kind === "app") {
-        await auth("/api/v1/admin/apps", { body: { appId: values.appId, name: values.name.trim(), packageName: values.packageName } }, scope.token);
+        const saved = await auth<Application>("/api/v1/admin/apps", { body: { ...(item.record ? { appId: item.record.app_id } : {}), name: values.name.trim(), packageName: values.packageName } }, scope.token);
+        if (editorRef.current !== item || scope.token !== tokenRef.current) return;
+        editorRef.current = null; setEditor(null); void message.success("已保存");
+        setView("apps"); await refreshApps(saved.app_id);
+        return;
       } else if (item.kind === "publication") {
         const body: Record<string, unknown> = { rollout: values.rollout, note: values.note || "" };
         if (item.patch) { body.targetVersionCode = values.targetVersionCode; body.patchVersion = values.patchVersion; }
@@ -309,7 +313,7 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
       } else if (item.kind === "delete-config") await post(scope, "config", { key: item.record.key, value: null });
       if (editorRef.current !== item || scope.token !== tokenRef.current) return;
       editorRef.current = null; setEditor(null); void message.success(item.kind === "publication" ? "发布成功" : item.kind === "delete-config" ? "配置已删除" : "已保存");
-      if (item.kind === "app") { setView("apps"); await refreshApps(values.appId); } else if (sameScope(scope, scopeRef.current)) await loadScope();
+      if (sameScope(scope, scopeRef.current)) await loadScope();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401 && scope.token === tokenRef.current) logout("会话已失效，请重新输入管理令牌。");
       else if (editorRef.current === item) setFormError(errorText(error));
@@ -390,7 +394,7 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
       </div>
     </main>
     <Modal open={Boolean(editor)} title={<div><p className="eyebrow dialog-context">{editor?.kind === "app" ? "应用管理" : `${editor?.scope.name || ""} / ${editor?.scope.channel || ""}`}</p>{editorTitle}</div>} width={editor?.kind === "publication" ? 680 : 560} forceRender onCancel={closeEditor} onOk={() => form.submit()} okText={editor?.kind === "publication" ? "确认发布" : destructive ? "确认操作" : "保存"} confirmLoading={busy} closable={!busy} maskClosable={!busy} keyboard={!busy} cancelButtonProps={{ disabled: busy }} okButtonProps={{ danger: destructive }}><Form form={form} layout="vertical" requiredMark={false} onFinish={submitEditor} disabled={busy}>
-      {editor?.kind === "app" && <><Form.Item name="name" label="应用名称" rules={[{ required: true, whitespace: true, max: 128, message: "请输入 1–128 字的应用名称" }]}><Input placeholder="例如：我的音乐" autoFocus /></Form.Item><Form.Item name="appId" label="应用标识 appId" extra="创建后不可变更。使用 1–64 位小写字母、数字、点、下划线或连字符。" rules={[{ required: true, pattern: identifier, message: "标识首位为字母或数字，仅允许小写字母、数字、点、下划线和连字符" }]}><Input readOnly={Boolean(editor.record)} maxLength={64} placeholder="my-app" /></Form.Item><Form.Item name="packageName" label="Android 包名" extra="包名与应用标识绑定，创建后不可变更。" rules={[{ required: true, pattern: /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/, max: 255, message: "请输入有效的 Android 包名" }]}><Input readOnly={Boolean(editor.record)} placeholder="com.example.myapp" /></Form.Item></>}
+      {editor?.kind === "app" && <><Form.Item name="name" label="应用名称" rules={[{ required: true, whitespace: true, max: 128, message: "请输入 1–128 字的应用名称" }]}><Input placeholder="例如：我的音乐" autoFocus /></Form.Item><Form.Item name="packageName" label="Android 包名" extra={editor.record ? "应用标识已由服务端生成且不可变更。" : "应用标识将由服务端随机生成，创建后不可变更。"} rules={[{ required: true, pattern: /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/, max: 255, message: "请输入有效的 Android 包名" }]}><Input readOnly={Boolean(editor.record)} placeholder="com.example.myapp" /></Form.Item></>}
       {editor?.kind === "publication" && <><div className="form-grid two">{editor.patch ? <><Form.Item name="targetVersionCode" label="目标 versionCode" extra="须与客户端当前整包版本一致" rules={[integerRule()]}><InputNumber aria-label="目标 versionCode" min={1} precision={0} /></Form.Item><Form.Item name="patchVersion" label="补丁版本号" extra="同一目标版本内递增" rules={[integerRule(1, 2147483647)]}><InputNumber aria-label="补丁版本号" min={1} max={2147483647} precision={0} /></Form.Item></> : <><Form.Item name="versionCode" label="版本号 versionCode" rules={[integerRule()]}><InputNumber aria-label="版本号 versionCode" min={1} precision={0} /></Form.Item><Form.Item name="versionName" label="版本名称" rules={[{ required: true, whitespace: true, max: 128 }]}><Input placeholder="1.0.0" /></Form.Item><Form.Item name="minSdk" label="最低 Android SDK" rules={[integerRule(1, 10000)]}><InputNumber aria-label="最低 Android SDK" min={1} max={10000} precision={0} /></Form.Item></>}<Form.Item name="rollout" label="初始放量（%）" extra="建议先保持 0%，验证后再放量。" rules={[integerRule(0, 100)]}><InputNumber aria-label="初始放量" min={0} max={100} precision={0} /></Form.Item></div><><Form.Item name="url" label="HTTPS 下载地址" rules={[{ required: true, type: "url" }]} preserve={false}><Input placeholder="https://cdn.example.com/app.apk" maxLength={4096} /></Form.Item><Form.Item name="sha256" label="SHA-256" rules={[{ required: true, pattern: /^[a-fA-F0-9]{64}$/, message: "请输入 64 位十六进制校验值" }]} preserve={false}><Input className="mono" maxLength={64} placeholder="64 位十六进制校验值" /></Form.Item><Form.Item name="size" label="文件大小（字节）" extra="未知可保留 0。" rules={[integerRule(0)]}><InputNumber aria-label="文件大小（字节）" min={0} precision={0} /></Form.Item></><Form.Item name="note" label={editor.patch ? "补丁说明" : "更新说明"} rules={[{ max: 16384 }]}><Input.TextArea rows={4} placeholder="向使用者说明本次更新内容" /></Form.Item><p className="hint">{editor.patch ? "补丁需要与基线 APK 的插桩配置匹配。" : "同一版本的文件内容不可替换，更新内容时请递增版本号。"}</p></>}
       {editor?.kind === "edit-release" && <><Form.Item name="note" label="更新说明" rules={[{ max: 16384 }]}><Input.TextArea rows={4} /></Form.Item><Form.Item name="apkUrl" label="下载外链" extra="此版本的下载地址不能清空；外链内容须与原文件 SHA-256 一致。" rules={[{ required: true }, { type: "url" }]}><Input maxLength={4096} /></Form.Item></>}
       {editor?.kind === "rollout" && <><p className="muted">同一设备稳定命中灰度。100% 表示向所有符合条件的客户端发布。</p><Form.Item name="percent" label="放量比例（%）" rules={[integerRule(0, 100)]}><InputNumber aria-label="放量比例" min={0} max={100} precision={0} /></Form.Item><Form.Item name="enabled" label="发布状态"><Select suffixIcon={<Icon name="chevronDown" />} options={[{ label: "启用，可向客户端下发", value: "true" }, { label: "停用，停止下发", value: "false" }]} /></Form.Item></>}

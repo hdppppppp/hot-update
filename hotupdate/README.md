@@ -75,7 +75,7 @@ class MyUpdateHost(context: Context) : UpdateHost {
 | 桃桃音乐 | `taotao-music` | `/api/v1/apps/taotao-music/bootstrap` |
 | 另一个应用 | `my-other-app` | `/api/v1/apps/my-other-app/bootstrap` |
 
-`appId` 必须先在服务器登记，格式为 `[a-z0-9][a-z0-9._-]{0,63}`，也是发布整包、补丁和远程配置时使用的应用 ID。
+`appId` 必须先在服务器登记；服务端注册应用时会随机生成符合 `[a-z0-9][a-z0-9._-]{0,63}` 的应用 ID，也是发布整包、补丁和远程配置时使用的应用 ID。
 **一个 Android 应用固定使用一个 `appId`，不能在不同应用之间混用，也不要在运行中切换。**
 本地补丁、下载文件和配置由 Android 应用的数据目录及宿主缓存隔离；补丁另有宿主 `versionCode` 校验，
 但 `versionCode` 和 SHA-256 都不能替代服务端的应用隔离，发补丁时仍须选对应用及其基线 APK。

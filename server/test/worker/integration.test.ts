@@ -75,6 +75,18 @@ beforeEach(async () => {
 });
 
 describe("multi-app metadata and update selection", () => {
+  it("generates an appId when registering an application without one", async () => {
+    const generated = await successful<{ app_id: string }>(await admin("/api/v1/admin/apps", {
+      name: "Generated app", packageName: "com.example.generated",
+    }));
+    expect(generated.app_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    const bootstrapResponse = await request(`${appPath(generated.app_id)}/bootstrap?versionCode=1&sdk=35`);
+    expect(bootstrapResponse.status).toBe(200);
+    expect((await bootstrapResponse.json() as Envelope<Bootstrap>).data).toMatchObject({
+      appId: generated.app_id, packageName: "com.example.generated",
+    });
+  });
+
   it("authenticates policy reads and isolates each app and channel's policy", async () => {
     await createApp();
     await createApp("reader");

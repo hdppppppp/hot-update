@@ -3,6 +3,7 @@ package com.taotao.music.update
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 /**
  * 热更新与远程配置客户端。
@@ -16,8 +17,9 @@ class AppUpdateApi(private val host: UpdateHost) {
     // GitHub 直链由服务端保存，客户端优先走代理；代理不可用时由下载器回退原链。
 
     fun bootstrap(versionCode: Long, sdk: Int, deviceId: String, channel: String = "release"): BootstrapResult {
-        val query = "?channel=${channel}&versionCode=$versionCode&sdk=$sdk&deviceId=$deviceId"
-        val connection = (URL("${host.endpoint}$PATH_BOOTSTRAP$query").openConnection() as HttpURLConnection).apply {
+        val query = "?channel=${encode(channel)}&versionCode=$versionCode&sdk=$sdk&deviceId=${encode(deviceId)}"
+        val endpoint = host.endpoint.trim().trimEnd('/')
+        val connection = (URL("$endpoint$PATH_BOOTSTRAP$query").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10_000
             readTimeout = 20_000
@@ -25,24 +27,28 @@ class AppUpdateApi(private val host: UpdateHost) {
             setRequestProperty("User-Agent", host.userAgent)
             host.currentToken()?.takeIf { it.isNotBlank() }?.let { setRequestProperty("Authorization", "Bearer $it") }
         }
-        val code = connection.responseCode
-        if (code !in 200..299) {
+        try {
+            val code = connection.responseCode
+            if (code !in 200..299) throw IllegalStateException("检查更新失败：HTTP $code")
+            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val result = JSONObject(body)
+            check(result.optInt("code", -1) == 0) { result.optString("message", "检查更新失败") }
+            val data = result.getJSONObject("data")
+            return BootstrapResult(
+                release = releaseOf(data.optJSONObject("update")),
+                forced = data.optJSONObject("update")?.optBoolean("forced") == true,
+                minSupportedVersionCode = data.optJSONObject("update")?.optLong("minSupportedVersionCode") ?: 0L,
+                patch = patchOf(data.optJSONObject("patch")),
+                config = configOf(data.optJSONObject("config")),
+                configVersion = data.optLong("configVersion"),
+            )
+        } finally {
             runCatching { connection.errorStream?.close() }
-            throw IllegalStateException("检查更新失败：HTTP $code")
+            connection.disconnect()
         }
-        val body = connection.inputStream.bufferedReader().use { it.readText() }
-        val result = JSONObject(body)
-        check(result.optInt("code") == 0) { result.optString("message", "检查更新失败") }
-        val data = result.getJSONObject("data")
-        return BootstrapResult(
-            release = releaseOf(data.optJSONObject("update")),
-            forced = data.optJSONObject("update")?.optBoolean("forced") == true,
-            minSupportedVersionCode = data.optJSONObject("update")?.optLong("minSupportedVersionCode") ?: 0L,
-            patch = patchOf(data.optJSONObject("patch")),
-            config = configOf(data.optJSONObject("config")),
-            configVersion = data.optLong("configVersion"),
-        )
     }
+
+    private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name())
 
     private fun releaseOf(update: JSONObject?): UpdateRelease? {
         if (update == null || !update.optBoolean("available")) return null

@@ -3,8 +3,10 @@ package com.taotao.hotfix
 import com.android.build.api.instrumentation.FramesComputationMode
 import com.android.build.api.instrumentation.InstrumentationScope
 import com.android.build.api.variant.AndroidComponentsExtension
+import com.android.build.api.variant.CanProduceConsumerProguardFiles
 import org.gradle.api.Plugin
 import org.gradle.api.Project
+import org.gradle.kotlin.dsl.register
 
 /**
  * 热修复插桩插件。
@@ -37,6 +39,23 @@ class HotfixInstrumentationPlugin : Plugin<Project> {
             ?: error("com.taotao.hotfix 必须应用在 Android 模块上")
 
         components.onVariants { variant ->
+            // 不注册变换和 keep 文件，关闭插桩不会顺带阻止宿主的正常 R8 优化。
+            if (!extension.enabled.get()) return@onVariants
+
+            val rules = project.tasks.register<GenerateHotfixKeepRules>(
+                "generate${variant.name.replaceFirstChar { it.uppercaseChar() }}HotfixKeepRules",
+            ) {
+                includedPackages.set(extension.includedPackages)
+                hotfixEnabled.set(extension.enabled)
+                outputFile.set(project.layout.buildDirectory.file("generated/hotfix/${variant.name}/hotfix-rules.pro"))
+            }
+            val rulesFile = rules.flatMap { it.outputFile }
+            variant.proguardFiles.add(rulesFile)
+            // 库自身可能不做 R8；同一套规则也必须随 AAR 传给最终宿主。
+            if (variant is CanProduceConsumerProguardFiles) {
+                variant.consumerProguardFiles.add(rulesFile)
+            }
+
             variant.instrumentation.transformClassesWith(
                 HotfixClassVisitorFactory::class.java,
                 // 只改本模块的类。用 ALL 会把 Compose runtime、media3 一起插一遍，

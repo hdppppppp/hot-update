@@ -17,10 +17,10 @@ import kotlinx.coroutines.launch
  *
  * ```kotlin
  * // ① Application.onCreate 里尽早调用（补丁要赶在首个业务调用前生效）：
- * HotUpdate.installPatches(this, deviceId(), myTokenProvider)
+ * val active = HotUpdate.installPatches(this)
  *
  * // ② 拿到管理器后挂进状态层（Compose 状态可直接观察）：
- * val hotUpdate = HotUpdate.create(this, myHost)
+ * val hotUpdate = HotUpdate.create(this, myHost, initialPatchVersion = active)
  * scope.launch { hotUpdate.updateManager.check() }
  * ```
  *

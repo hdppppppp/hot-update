@@ -1,6 +1,7 @@
 /**
  * 零依赖自建热更新服务入口：`npm start` 或
  * `node dist/server-cli.js --port 4730 --token <管理令牌> --data <目录> [--persist <快照.json>]`
+ * 外网部署加 `--public-endpoint https://updates.example.com`；受信反代可加 `--trust-proxy`。
  *
  * 起来之后：
  * - 客户端/SDK 把 endpoint 指到 http://127.0.0.1:<port> 即可完成 bootstrap/下载；
@@ -17,9 +18,15 @@ const port = Number(argOf("port") ?? 4730);
 const token = argOf("token");
 const dataDir = argOf("data");
 const persistPath = argOf("persist");
+const publicEndpoint = argOf("public-endpoint");
+if (process.argv.includes("--public-endpoint") && (!publicEndpoint || publicEndpoint.startsWith("--"))) {
+  throw new Error("--public-endpoint 缺少完整的 http/https 地址");
+}
+const trustProxy = process.argv.includes("--trust-proxy");
 
-const server = createHotUpdateServer({ port, adminToken: token, dataDir, persistPath });
+const server = createHotUpdateServer({ port, adminToken: token, dataDir, persistPath, publicEndpoint, trustProxy });
 await server.listen();
 console.log(`[hotupdate-server] 监听 http://0.0.0.0:${server.port}`);
 console.log(`[hotupdate-server] 管理接口 ${token ? "已启用（Bearer 令牌鉴权）" : "未启用（未传 --token）"}`);
 console.log(`[hotupdate-server] 数据目录 ${dataDir ?? "<cwd>/.hotupdate-data"}`);
+console.log(`[hotupdate-server] 下载基址 ${publicEndpoint ?? (trustProxy ? "受信反代请求头" : "直连请求来源")}`);

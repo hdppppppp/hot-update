@@ -29,7 +29,7 @@ version = rootProject.file("VERSION").readText().trim()
 
 android {
     namespace = "com.taotao.music.hotupdate"
-    compileSdk = 37
+    compileSdk = providers.gradleProperty("hotupdate.compileSdk").getOrElse("37").toInt()
     defaultConfig {
         minSdk = 24
         // 模块自身的 keep 规则随 AAR 下发（-dontobfuscate / -dontoptimize 是全局构建
@@ -47,6 +47,9 @@ android {
             withSourcesJar()
         }
     }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 tasks.withType<KotlinCompile>().configureEach {
@@ -61,7 +64,10 @@ dependencies {
     implementation("androidx.compose.runtime:runtime")
     // UpdateInstaller 经 androidx.core 的 FileProvider 唤起系统安装器。
     implementation("androidx.core:core-ktx:1.15.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    api("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }
 
 afterEvaluate {

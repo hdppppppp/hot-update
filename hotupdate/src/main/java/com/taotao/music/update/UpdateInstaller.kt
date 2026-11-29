@@ -41,7 +41,7 @@ class UpdateInstaller(context: Context) {
         if (!apk.isFile) return "安装包不存在，请重新下载"
         if (!canInstall()) {
             requestInstallPermission()
-            return "请先允许桃桃音乐安装应用，然后重试"
+            return "请先允许本应用安装应用，然后重试"
         }
         return runCatching {
             val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", apk)

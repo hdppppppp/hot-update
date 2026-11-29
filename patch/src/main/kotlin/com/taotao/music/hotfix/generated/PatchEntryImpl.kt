@@ -2,9 +2,9 @@ package com.taotao.music.hotfix.generated
 
 import com.taotao.music.hotfix.PatchDispatcher
 import com.taotao.music.hotfix.PatchEntry
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.Base64
 
 /**
  * 1.0.128 IM 已读热修。悟空把 type=99 已读回执作为持久内部消息随会话同步返回；旧包
@@ -88,7 +88,7 @@ class PatchEntryImpl : PatchEntry {
 
     private fun payloadOf(message: JSONObject): JSONObject {
         val raw = message.optString("payload")
-        val decoded = runCatching { String(Base64.getDecoder().decode(raw), Charsets.UTF_8) }.getOrDefault(raw)
+        val decoded = runCatching { String(Base64.decode(raw, Base64.DEFAULT), Charsets.UTF_8) }.getOrDefault(raw)
         return runCatching { JSONObject(decoded) }.getOrDefault(JSONObject())
     }
 

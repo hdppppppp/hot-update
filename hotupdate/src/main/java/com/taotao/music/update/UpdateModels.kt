@@ -55,5 +55,5 @@ data class UpdateStatus(
 ) {
     /** 是否需要用界面拦住用户。强制更新在检查完成后的所有阶段都要拦。 */
     val blocking: Boolean
-        get() = forced && stage != UpdateStage.IDLE && stage != UpdateStage.CHECKING && stage != UpdateStage.UP_TO_DATE
+        get() = forced && stage != UpdateStage.IDLE && stage != UpdateStage.UP_TO_DATE
 }

@@ -4,7 +4,8 @@ plugins {
 }
 
 group = "io.autopatch"
-version = "0.1.0-SNAPSHOT"
+// CI/CD 与仓库发布版本对齐；单独拎出此项目时仍可直接构建快照。
+version = providers.gradleProperty("releaseVersion").getOrElse("0.1.0-SNAPSHOT")
 
 repositories {
     mavenCentral()

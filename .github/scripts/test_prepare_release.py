@@ -73,7 +73,7 @@ class ReleaseTests(unittest.TestCase):
         assets = self.fixtures()
         for relative in (
             "patch/build/outputs/patch.apk", "hotupdate/build/outputs/aar/hotupdate-debug.aar",
-            "hotupdate-node/taotao-hotupdate-node-1.2.3.tgz",
+            "server/unrelated-package-1.2.3.tgz",
             "build-logic/build/publications/hotfixInstrumentationPluginMarkerMaven/pom-default.xml",
         ):
             self.write(relative, b"must not be released")

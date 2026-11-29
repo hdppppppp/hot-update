@@ -3,14 +3,14 @@
 Android 方法级热修复 + 整包更新 / 灰度发布 / 远程配置的完整可复用实现。
 
 本仓库从 [taotaomusic/core](https://github.com/taotaomusic/core) 的热更新模块同步而来，
-包含客户端运行时、补丁生成器、Node 服务端 SDK 与自建服务参考实现。
+包含客户端运行时、补丁生成器，以及 Cloudflare Workers 多应用热更新服务器与网页管理后台。
 
 ## 目录
 
 | 目录 | 内容 |
 | --- | --- |
-| `hotupdate/` | Kotlin/Android library：整包更新、远程配置、DEX 热修运行时，宿主经 `UpdateHost` 契约接入 |
-| `hotupdate-node/` | 零运行时依赖的 Node SDK：bootstrap 客户端、断点续传下载、灰度分桶、TOTP、发布管理接口，以及 `createHotUpdateServer` 自建服务 |
+| [hotupdate/](hotupdate/README.md) | Kotlin/Android library：整包更新、远程配置、DEX 热修运行时，宿主经 `UpdateHost` 契约接入 |
+| [server/](server/README.md) | Workers 服务与网页管理后台：D1 保存更新清单，R2 保存安装包与补丁，[部署指南](server/DEPLOY.md) |
 | `autopatch/` | 补丁自动生成器（独立 JVM 工程）：对比 base→head 构建产物，判定可热修方法并生成补丁 DEX |
 | `build-logic/` | Gradle 插桩插件 `com.taotao.hotfix`：编译期在可热修方法入口插入补丁分发判断 |
 | `patch/` | 补丁模块示例：把补丁代码编译并打包成可下发的 `patch-<n>.apk` |
@@ -108,22 +108,53 @@ hotfix {
 再按 `autopatch` 的流程生成补丁，或用 `patch/` 示例打包。
 不需要插桩时，上面的插件与 `hotfix { }` 配置可以完全省略。
 
-### Node 侧
+### 服务端与网页管理后台
+
+`server` 使用 Cloudflare Workers + D1 / R2，React 19 + Ant Design 6 网页后台与 API 一起部署，前端由 Vite 8 构建。
+本地启动：
 
 ```powershell
-npm install https://github.com/hdppppppp/hot-update/releases/download/v1.0.0/taotao-hotupdate-node-1.0.0.tgz
+cd server
+npm ci
+Copy-Item .dev.vars.example .dev.vars
+# 修改 .dev.vars 中的 ADMIN_TOKEN 为自己的本地管理令牌
+npm run db:local
+npm run dev
 ```
 
-或在本仓库直接运行：
+浏览器打开 `http://localhost:8787`，输入 `ADMIN_TOKEN` 登录。
+后台可注册 / 改名应用、切换渠道、上传整包与补丁或登记外链、调整放量与启停、设置强更下限和远程配置。
+令牌只保存在页面内存，刷新后需要重新登录。
+
+开发工具需要 Node.js 22.12+，建议 24 LTS；线上运行在 Workers，无需维护 Node 服务进程。
+本地完整验证无需 Cloudflare 凭据：
 
 ```powershell
-cd hotupdate-node
-npm install
-npm run verify   # tsc 构建 + 全部单测
-npm start -- --port 4730 --token <管理令牌> --data ./data
+npm run verify   # React 构建、两端类型检查、Workers 打包与本地 D1 / R2 集成测试
 ```
 
-客户端/SDK/服务端的调用方式见 [`hotupdate-node/README.md`](hotupdate-node/README.md)。
+前端源码在 [server/web/](server/web/)，Vite 生成的 `public/` 不提交。开发时可另开终端执行 `npm run dev:web`，
+通过 `http://127.0.0.1:5173` 使用热重载，API 代理到已运行的本地 Workers。
+工程命令与功能见 [server/README.md](server/README.md)，Cloudflare 资源创建及前后端一次部署见 [部署指南](server/DEPLOY.md)。
+
+### Cloudflare Workers：多个应用共用一套热更新服务器
+
+部署一套 Workers，使用 D1 保存更新清单与远程配置，R2 保存 APK 和补丁。
+每个应用登记独立的 `appId`，分别管理整包版本、补丁、灰度和配置；应用之间可以使用相同的版本号。
+
+Android 宿主在 `UpdateHost` 中指定公共服务器和自己的应用 ID：
+
+```kotlin
+override val endpoint = "https://updates.example.workers.dev"
+override val appId = "taotao-music"
+```
+
+客户端调用 `/api/v1/apps/taotao-music/bootstrap`；另一个应用使用自己的 `appId`，仍连接同一个服务器。
+应用 ID 格式为 `[a-z0-9][a-z0-9._-]{0,63}`，须与管理端发布时选择的应用一致。
+一个 Android 应用固定使用一个 ID，不可跨应用混用，补丁仍须针对该应用的基线 APK 生成。
+
+D1 / R2 创建、管理员令牌、部署与发布操作见 [Workers 部署指南](server/DEPLOY.md)。
+Android 必须配置网页后台登记的 `appId`，检查与下载接口均按应用隔离，客户端无需管理令牌。
 
 ### 源码接入（可选）
 
@@ -159,6 +190,7 @@ Android SDK 从 `local.properties` 的 `sdk.dir` 或 `ANDROID_HOME` 读取。
 
 - Android：单测、lint、release AAR、源码包、发布元数据及示例补丁打包。
 - JVM：插桩插件与补丁生成器的测试、插件 JAR、补丁生成器 ZIP，以及发布脚本测试。
+- Workers 与 React 网页后台：使用 Node.js 24 开发工具，在 `server` 执行依赖安装和完整验证，构建前端，检查两端类型、部署打包与本地 D1 / R2 运行时，无需 Cloudflare 凭据。
 
 使用 JDK 21、Android Platform 37.0 和固定版本的 GitHub Actions。测试与 lint 报告无论成功失败
 都会保留 14 天；成功后可在 Actions 页面下载 `android-build`、`jvm-build` 和 `example-patch`。

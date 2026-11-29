@@ -3,14 +3,17 @@
 ## 1. 目标与范围
 
 本文保留原始设计依据，并记录当前已落地的能力。整包更新、远程配置和 DEX 逻辑热修都已实现；
-实际发布步骤以 [RELEASE.md](RELEASE.md) 为准。
+当前 Android 接入见 [hotupdate/README.md](hotupdate/README.md)，服务端部署与发布步骤见
+[server/DEPLOY.md](server/DEPLOY.md)。
 
 > **实现状态说明**：本文第 2、3 节保留迁移前的路由和 SQLite 设计，用于解释约束，文中的
-> `server/src/routes/api.ts`、旧脚本路径和 SQLite DDL **不是当前文件布局或可直接执行的实现**。
-> 现行 NestJS 模块、104 条路由、PostgreSQL 表结构和契约边界以
-> [server/wiki/00-code-index.md](server/wiki/00-code-index.md)、
-> [server/wiki/30-api-conventions.md](server/wiki/30-api-conventions.md) 与
-> [server/wiki/40-database-overview.md](server/wiki/40-database-overview.md) 为准。
+> `server/src/routes/api.ts`、旧脚本路径和 SQLite DDL 属于上游桃桃音乐应用，**不是本仓库当前同名目录的布局或可执行实现**。
+> 本仓库当前服务位于 [server/](server/README.md)，运行在 Cloudflare Workers，入口为
+> [server/src/worker/index.ts](server/src/worker/index.ts)，React 19 + Ant Design 6 网页后台与 API 一起部署。
+> 前端源码在 [server/web/](server/web/)，由 Vite 8 生成忽略提交的 `server/public/` 静态资源。
+> Workers 使用 D1 + R2，按 `appId + channel` 隔离更新、补丁和配置；多应用接入和部署以
+> [server/DEPLOY.md](server/DEPLOY.md) 为准。上游 NestJS / PostgreSQL 架构属于
+> [taotaomusic/core](https://github.com/taotaomusic/core)，不影响这里的独立服务。
 
 | 能力 | 说明 |
 | --- | --- |
@@ -223,9 +226,11 @@ function bucketOf(releaseId: number, subject: string): number {
 
 ### 3.4 发布流程
 
-不做管理后台 —— 与项目现有「本地构建 + 手工交付」的节奏一致，也不引入新的鉴权面。
+最初计划不做管理后台，采用本地构建与手工交付；下面保留当时的脚本方案作为历史设计。
 
-> 落地时的偏移：当初设想的是本地脚本直连数据库，实际实现成了需要管理员会话（`Authorization: Bearer`）的管理接口（见 `server/README.md` 的「热更新」一节），下面这几个脚本并不存在。
+> 历史实现的偏移：上游后来采用需要管理员会话（`Authorization: Bearer`）的管理接口，下面这几个脚本并不存在。
+> 当前独立服务通过网页后台 / 管理 API 发布，网页使用 `ADMIN_TOKEN`，按应用与渠道选择产物；
+> 见 [server/README.md](server/README.md) 与 [部署指南](server/DEPLOY.md)。
 
 ```powershell
 # 1. 构建
@@ -256,7 +261,8 @@ node server\tools\min-version.mjs --version 55
 > 契约注入令牌、设备号、远程配置与划掉记录，实现见 androidApp 的
 > `update/TaotaoUpdateHost.kt`；强制更新门禁 UI（`ui/update/UpdateGate.kt`）仍留在 androidApp。
 > 其它 Kotlin 客户端用 `HotUpdate` 门面接入（`hotupdate/README.md` 有 30 秒接入指南）；
-> Node 侧配套 `hotupdate-node/` SDK（bootstrap 客户端、灰度分桶、TOTP、管理接口）。
+> 服务端与网页后台位于 [server/](server/README.md)，宿主必须设置网页中登记的 `UpdateHost.appId`，
+> 请求 `/api/v1/apps/:appId/bootstrap`。接口的默认空值只保留上游协议兼容能力，当前 Workers 服务要求明确应用 ID。
 
 下表为**拆分前** androidApp 内的原始布局（现 update/hotfix 两包位于 `hotupdate/src/main/java/`，职责不变）：
 

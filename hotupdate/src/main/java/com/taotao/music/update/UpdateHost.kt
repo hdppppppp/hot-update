@@ -11,6 +11,14 @@ interface UpdateHost {
     /** 服务端 base URL，例如 `https://music.xydaigua.cn`。 */
     val endpoint: String
 
+    /**
+     * 多应用服务器登记的应用 ID，例如 `taotao-music`；同一个 Android 应用固定使用一个 ID。
+     *
+     * 只允许 1–64 位小写字母、数字、点、下划线和连字符，首位必须为字母或数字。
+     * null 保持旧版单应用接口兼容；空串或非法 ID 会拒绝检查，不会回退到旧接口。
+     */
+    val appId: String? get() = null
+
     /** 全 App 统一 User-Agent。 */
     val userAgent: String
 

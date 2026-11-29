@@ -1,0 +1,10 @@
+# 构建产物与依赖
+node_modules/
+dist/
+public/
+
+# Cloudflare 本地状态与管理令牌
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example

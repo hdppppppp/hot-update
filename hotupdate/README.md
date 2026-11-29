@@ -50,22 +50,41 @@ dependencies {
 
 已有 FileProvider 时，将这个 `files-path` 合并到已有 paths 文件，并确保 authority 为
 `${applicationId}.fileprovider`。Android 8+ 首次安装会打开“安装未知应用”授权页，返回应用后再点安装。
-生产环境的检查和下载地址均使用 HTTPS；配套 Node 服务通过 HTTPS 反代部署时，设置
-`publicEndpoint: "https://updates.example.com"`（CLI：`--public-endpoint`）。
+生产环境的检查和下载地址均使用 HTTPS；Cloudflare 部署后的服务域名直接用作 `endpoint`，
+下载域名配置见 [server 部署指南](../server/DEPLOY.md)。
 
 ### 3. 实现宿主契约
 
 ```kotlin
 class MyUpdateHost(context: Context) : UpdateHost {
-    override val endpoint = "https://music.xydaigua.cn"   // 你的服务端
+    override val endpoint = "https://updates.example.workers.dev" // 共用的热更新服务器
+    override val appId = "taotao-music"                           // 服务端登记的应用 ID
     override val userAgent = "MyApp/1.0"
     override val config: UpdateConfigStore = MyConfigStore(context) // 远程配置缓存（可先用内存实现）
-    override fun currentToken(): String? = mySession.token        // 未登录返回 null 即可
+    override fun currentToken(): String? = null                   // Workers 使用稳定设备号分桶
     override fun deviceId(): String = myDeviceId                  // 首次生成后必须稳定
     override fun dismissedVersionCode(): Long = myPrefs.dismissedVersion
     override fun commitDismissed(versionCode: Long) { myPrefs.dismissedVersion = versionCode }
 }
 ```
+
+多个应用共用一套 Cloudflare Workers 服务时，`endpoint` 相同，每个应用使用自己独立的 `appId`：
+
+| Android 应用 | `appId` 示例 | 检查接口 |
+| --- | --- | --- |
+| 桃桃音乐 | `taotao-music` | `/api/v1/apps/taotao-music/bootstrap` |
+| 另一个应用 | `my-other-app` | `/api/v1/apps/my-other-app/bootstrap` |
+
+`appId` 必须先在服务器登记，格式为 `[a-z0-9][a-z0-9._-]{0,63}`，也是发布整包、补丁和远程配置时使用的应用 ID。
+**一个 Android 应用固定使用一个 `appId`，不能在不同应用之间混用，也不要在运行中切换。**
+本地补丁、下载文件和配置由 Android 应用的数据目录及宿主缓存隔离；补丁另有宿主 `versionCode` 校验，
+但 `versionCode` 和 SHA-256 都不能替代服务端的应用隔离，发补丁时仍须选对应用及其基线 APK。
+生产环境的检查和补丁下载地址都必须使用 HTTPS。
+
+接入本仓库 Workers 服务必须设置已登记的 `appId`。接口默认 `null` 仅用于上游旧单应用协议兼容，
+本服务不提供该旧路由。
+指定空串、非法 ID 会在发请求前失败；应用不存在时会报告服务端错误，均不会自动回退到其他应用。
+Workers 部署及网页应用登记见 [server 部署指南](../server/DEPLOY.md)，后台功能见 [server 说明](../server/README.md)。
 
 `UpdateConfigStore` 最小实现（生产建议落盘，参考 androidApp 的 `RemoteConfigStore`）：
 
@@ -176,14 +195,19 @@ scope.launch {
 生成补丁时的 `--allow` 必须与该范围一致；R8 保留规则必须从基线 APK 构建时就启用，不能事后补加。
 只接整包更新和远程配置时无需给宿主业务模块插桩。
 
-## 服务端接口（配套 Node SDK 见 `../hotupdate-node/`）
+## 服务端接口
+
+多应用 Cloudflare Workers 接口由 `UpdateHost.appId` 选择，响应仍包含更新、补丁、远程配置：
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| GET | `/api/v1/app/bootstrap` | 更新 + 补丁 + 远程配置一次取回（公开，令牌可选） |
-| GET | `/api/v1/app/apk/:versionCode` | 下载整包 |
-| GET | `/api/v1/app/patch/:targetVersionCode/:patchVersion` | 下载补丁 |
-| POST | `/api/v1/app/admin/*` | 发布登记 / 放量 / 补丁 / 远程配置（管理员会话） |
+| GET | `/api/v1/apps/:appId/bootstrap` | 指定应用的更新 + 补丁 + 远程配置 |
+
+客户端下载 bootstrap 响应中的 `apkUrl` / `patch.url`，无需拼接文件下载路径。
+管理、发布和存储配置见 [server 部署指南](../server/DEPLOY.md)。
+
+管理员在服务根地址打开网页后台，使用 `ADMIN_TOKEN` 管理各应用的版本、补丁、渠道和配置。
+Android 客户端不持有该令牌，公开更新接口始终按稳定设备号灰度分桶。
 
 ## 不可破坏的约定
 
@@ -194,8 +218,9 @@ scope.launch {
    依赖方向永远 app -> 模块。
 3. **补丁与宿主版本严格绑定**：`AvailablePatch.targetVersionCode` 必须与本机 versionCode
    相等，补丁方法签名是按那一份代码生成的。
-4. **令牌过期也要照发**：检查更新用 `currentToken()`（不续期），服务端对过期令牌降级为
-   按设备号分桶，绝不能因 401 断掉更新通道。
+4. **管理令牌不进入客户端**：`ADMIN_TOKEN` 仅供网页 / 管理 API 使用，Workers 的公开更新接口
+   使用稳定设备号分桶，`currentToken()` 可以返回 `null`，检查更新不能触发宿主登录续期。
+5. **每个应用固定一个 `appId`**：服务端分别存放各应用的版本、补丁和远程配置；不要复用另一应用的 ID。
 
 ## 模块内文件
 
@@ -204,7 +229,7 @@ scope.launch {
 | `update/HotUpdate.kt` | 一站式门面：installPatches + create + 会话 |
 | `update/UpdateHost.kt` | 宿主依赖契约 + 远程配置契约 |
 | `update/UpdateManager.kt` | 检查/下载/安装编排，Compose 状态暴露 |
-| `update/AppUpdateApi.kt` | `/app/bootstrap` 客户端（HttpURLConnection） |
+| `update/AppUpdateApi.kt` | 按 `appId` 构造 bootstrap 检查请求 |
 | `update/UpdateDownloader.kt` | 分片下载 + sha256 校验 + 断点续传 |
 | `update/UpdateInstaller.kt` | FileProvider 唤起系统安装器 |
 | `update/UpdateModels.kt` | UpdateRelease / AvailablePatch / UpdateStatus 模型 |

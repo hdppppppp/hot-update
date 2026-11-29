@@ -18,6 +18,7 @@ class AppUpdateApiTest {
     private var query: Map<String, String> = emptyMap()
     private var path = ""
     private var authorization: String? = null
+    private var statusCode = 200
     private var body = """{"code":0,"data":{"update":{"available":false},"config":{"notice":"你好"},"configVersion":1}}"""
 
     @Before fun setUp() {
@@ -30,7 +31,7 @@ class AppUpdateApiTest {
             }
             authorization = exchange.requestHeaders.getFirst("Authorization")
             val response = body.toByteArray(Charsets.UTF_8)
-            exchange.sendResponseHeaders(200, response.size.toLong())
+            exchange.sendResponseHeaders(statusCode, response.size.toLong())
             exchange.responseBody.use { it.write(response) }
             exchange.close()
         }
@@ -66,6 +67,65 @@ class AppUpdateApiTest {
         assertEquals(2, host.tokenReads)
     }
 
+    @Test fun appIdSelectsApplicationAndPreservesTheBootstrapContract() {
+        host.appId = "taotao.music_2-beta"
+        host.token = "app-token"
+        body = """{"code":0,"data":{"update":{"available":true,"versionCode":72,"versionName":"1.2","apkUrl":"https://updates.example.com/music.apk","forced":true,"minSupportedVersionCode":70},"patch":{"available":true,"targetVersionCode":71,"patchVersion":2,"url":"https://updates.example.com/music.dex","sha256":"ABCDEF"},"config":{"notice":"你好"},"configVersion":3}}"""
+
+        val result = AppUpdateApi(host).bootstrap(71L, 35, "设备+1", "beta & internal")
+
+        assertEquals("/api/v1/apps/taotao.music_2-beta/bootstrap", path)
+        assertEquals("71", query["versionCode"])
+        assertEquals("35", query["sdk"])
+        assertEquals("设备+1", query["deviceId"])
+        assertEquals("beta & internal", query["channel"])
+        assertEquals("Bearer app-token", authorization)
+        assertEquals(72L, result.release?.versionCode)
+        assertTrue(result.forced)
+        assertEquals(70L, result.minSupportedVersionCode)
+        assertEquals(71L, result.patch?.targetVersionCode)
+        assertEquals(2, result.patch?.patchVersion)
+        assertEquals("abcdef", result.patch?.sha256)
+        assertEquals("你好", result.config["notice"])
+        assertEquals(3L, result.configVersion)
+    }
+
+    @Test fun applicationIdsAcceptTheMinimumAndMaximumLength() {
+        listOf("0", "a".repeat(64)).forEach { appId ->
+            host.appId = appId
+
+            AppUpdateApi(host).bootstrap(71L, 35, "d")
+
+            assertEquals("/api/v1/apps/$appId/bootstrap", path)
+        }
+    }
+
+    @Test fun invalidApplicationIdsAreRejectedBeforeAnyRequest() {
+        listOf("", " ", " music", "music ", "Music", "../music", "a/b", "a%2fb", "a?b", "a#b", "-a", "_a", "应用", "a".repeat(65)).forEach { appId ->
+            host.appId = appId
+
+            assertThrows("appId=$appId", IllegalArgumentException::class.java) {
+                AppUpdateApi(host).bootstrap(71L, 35, "d")
+            }
+        }
+
+        assertEquals("", path)
+        assertEquals(0, host.tokenReads)
+    }
+
+    @Test fun unknownApplicationDoesNotFallBackToTheLegacyApplication() {
+        host.appId = "unknown-app"
+        statusCode = 404
+
+        val failure = assertThrows(IllegalStateException::class.java) {
+            AppUpdateApi(host).bootstrap(71L, 35, "d")
+        }
+
+        assertEquals("检查更新失败：HTTP 404", failure.message)
+        assertEquals("/api/v1/apps/unknown-app/bootstrap", path)
+        assertEquals(1, host.tokenReads)
+    }
+
     @Test fun missingSuccessCodeIsRejected() {
         body = """{"data":{"update":{"available":false}}}"""
 
@@ -80,6 +140,7 @@ class AppUpdateApiTest {
     }
 
     private class TestHost(override val endpoint: String) : UpdateHost {
+        override var appId: String? = null
         override val userAgent = "api-test"
         var token: String? = null
         var tokenReads = 0

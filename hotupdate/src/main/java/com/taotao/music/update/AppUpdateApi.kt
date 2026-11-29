@@ -18,8 +18,9 @@ class AppUpdateApi(private val host: UpdateHost) {
 
     fun bootstrap(versionCode: Long, sdk: Int, deviceId: String, channel: String = "release"): BootstrapResult {
         val query = "?channel=${encode(channel)}&versionCode=$versionCode&sdk=$sdk&deviceId=${encode(deviceId)}"
+        val path = bootstrapPath()
         val endpoint = host.endpoint.trim().trimEnd('/')
-        val connection = (URL("$endpoint$PATH_BOOTSTRAP$query").openConnection() as HttpURLConnection).apply {
+        val connection = (URL("$endpoint$path$query").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10_000
             readTimeout = 20_000
@@ -49,6 +50,14 @@ class AppUpdateApi(private val host: UpdateHost) {
     }
 
     private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name())
+
+    private fun bootstrapPath(): String {
+        val appId = host.appId ?: return PATH_BOOTSTRAP
+        require(APP_ID_PATTERN.matches(appId)) {
+            "appId 必须为 1–64 位小写字母、数字、点、下划线或连字符，首位必须为字母或数字"
+        }
+        return "/api/v1/apps/$appId/bootstrap"
+    }
 
     private fun releaseOf(update: JSONObject?): UpdateRelease? {
         if (update == null || !update.optBoolean("available")) return null
@@ -95,5 +104,6 @@ class AppUpdateApi(private val host: UpdateHost) {
 
     private companion object {
         const val PATH_BOOTSTRAP = "/api/v1/app/bootstrap"
+        val APP_ID_PATTERN = Regex("[a-z0-9][a-z0-9._-]{0,63}")
     }
 }

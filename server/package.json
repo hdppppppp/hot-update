@@ -1,0 +1,40 @@
+{
+  "name": "hotupdate-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "多应用热更新服务与网页管理后台，部署于 Cloudflare Workers、D1 和 R2",
+  "license": "GPL-3.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "npm run build:web && tsc --noEmit && wrangler deploy --dry-run --outdir dist",
+    "build:web": "tsc -p tsconfig.web.json --noEmit && vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "test": "vitest run",
+    "verify": "npm run build && npm test",
+    "start": "npm run dev",
+    "dev": "npm run build:web && wrangler dev",
+    "dev:web": "vite --host 127.0.0.1",
+    "db:local": "wrangler d1 migrations apply hotupdate --local",
+    "db:remote": "wrangler d1 migrations apply hotupdate --remote",
+    "deploy": "npm run build:web && wrangler deploy"
+  },
+  "dependencies": {
+    "antd": "^6.7.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "typescript": "^7.0.2",
+    "@cloudflare/vitest-plugin": "^1.10.0",
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "vitest": "^4.1.12",
+    "vite": "^8.4.0",
+    "wrangler": "^4.169.0"
+  }
+}

@@ -8,6 +8,11 @@ local.properties
 .vscode/
 __pycache__/
 
-# Node SDK 构建产物
-hotupdate-node/node_modules/
-hotupdate-node/dist/
+# 统一服务工程的依赖、构建产物与 Cloudflare 本地状态
+server/node_modules/
+server/dist/
+server/public/
+server/.wrangler/
+server/.dev.vars
+server/.dev.vars.*
+!server/.dev.vars.example

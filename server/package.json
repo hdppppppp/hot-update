@@ -2,7 +2,7 @@
   "name": "hotupdate-server",
   "version": "1.0.0",
   "private": true,
-  "description": "多应用热更新服务与网页管理后台，部署于 Cloudflare Workers、D1 和 R2",
+  "description": "多应用热更新服务与网页管理后台，部署于 Cloudflare Workers 与 D1",
   "license": "GPL-3.0",
   "type": "module",
   "engines": {

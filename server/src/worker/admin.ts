@@ -1,4 +1,3 @@
-import { upload } from "./files.ts";
 import { bodyObject, fail, flag, httpsUrl, identifier, integer, json, sha256, text } from "./http.ts";
 import type { App, Config, Env, Patch, Release } from "./models.ts";
 import { manageGithub } from "./github.ts";
@@ -48,19 +47,12 @@ export async function appAdmin(request: Request, env: Env, appId: string, path: 
     return fail(404, "管理接口不存在");
   }
   if (request.method !== "POST") fail(405, "请求方法不支持");
-  if (path === "releases" || path === "patches") {
-    const params: Record<string, unknown> = Object.fromEntries(url.searchParams);
-    if (params.enabled !== undefined) {
-      if (params.enabled !== "true" && params.enabled !== "false") fail(400, "enabled 不合法");
-      params.enabled = params.enabled === "true";
-    }
-    return path === "releases" ? publishRelease(request, env, appId, params, false) : publishPatch(request, env, appId, params, false);
-  }
+  if (path === "releases" || path === "patches") fail(410, "已取消文件直传，请使用 HTTPS 下载链接或 GitHub Release Webhook");
   const body = await bodyObject(request);
   const channel = identifier(body.channel ?? "release", "channel");
   switch (path) {
-    case "releases/link": return publishRelease(request, env, appId, body, true);
-    case "patches/link": return publishPatch(request, env, appId, body, true);
+    case "releases/link": return publishRelease(env, appId, body);
+    case "patches/link": return publishPatch(env, appId, body);
     case "rollout": {
       const versionCode = integer(body.versionCode, "versionCode");
       const percent = integer(body.percent, "percent", 0, 100);
@@ -101,7 +93,7 @@ export async function appAdmin(request: Request, env: Env, appId: string, path: 
       if (!record) fail(404, "版本不存在");
       const note = body.releaseNote === undefined ? record.release_note : text(body.releaseNote, "releaseNote");
       const link = body.apkUrl === undefined ? record.apk_url : body.apkUrl === "" ? "" : httpsUrl(body.apkUrl);
-      if (!link && !record.apk_file) fail(400, "外链版本没有 R2 安装包，不能清空 apkUrl");
+      if (!link) fail(400, "下载地址不能为空");
       await env.DB.prepare(
         "UPDATE releases SET release_note = ?, apk_url = ? WHERE app_id = ? AND channel = ? AND version_code = ?",
       ).bind(note, link, appId, channel, version).run();
@@ -112,7 +104,7 @@ export async function appAdmin(request: Request, env: Env, appId: string, path: 
   }
 }
 
-async function publishRelease(request: Request, env: Env, appId: string, body: Record<string, unknown>, external: boolean) {
+async function publishRelease(env: Env, appId: string, body: Record<string, unknown>) {
   const channel = identifier(body.channel ?? "release", "channel");
   const version = integer(body.versionCode, "versionCode");
   const versionName = text(body.versionName, "versionName", 128).trim();
@@ -121,29 +113,27 @@ async function publishRelease(request: Request, env: Env, appId: string, body: R
   const minSdk = integer(body.minSdk ?? 24, "minSdk", 1, 10_000);
   const rollout = integer(body.rollout ?? 0, "rollout", 0, 100);
   const enabled = flag(body.enabled);
-  const note = text((external ? body.releaseNote : body.note) ?? "", "releaseNote");
-  const link = external ? httpsUrl(body.apkUrl) : "";
-  let size = external ? integer(body.apkSize ?? 0, "apkSize", 0) : 0;
-  const key = external ? "" : `apps/${appId}/${channel}/releases/${version}/${checksum}.apk`;
+  const note = text(body.releaseNote ?? body.note ?? "", "releaseNote");
+  const link = httpsUrl(body.apkUrl);
+  const size = integer(body.apkSize ?? 0, "apkSize", 0);
   const existing = await env.DB.prepare(
     "SELECT apk_sha256 FROM releases WHERE app_id = ? AND channel = ? AND version_code = ?",
   ).bind(appId, channel, version).first<{ apk_sha256: string }>();
   if (existing && existing.apk_sha256 !== checksum) fail(409, "同一版本的文件不可替换，请增加 versionCode");
-  if (!external) size = await upload(env.FILES, request, key, checksum);
   const result = await env.DB.prepare(
     `INSERT INTO releases(app_id, channel, version_code, version_name, apk_file, apk_url, apk_size, apk_sha256,
        release_note, rollout_percent, min_sdk, enabled, published_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(app_id, channel, version_code) DO UPDATE SET
-       version_name = excluded.version_name, apk_file = CASE WHEN excluded.apk_file = '' THEN releases.apk_file ELSE excluded.apk_file END,
+       version_name = excluded.version_name, apk_file = excluded.apk_file,
        apk_url = excluded.apk_url, apk_size = excluded.apk_size, release_note = excluded.release_note,
        min_sdk = excluded.min_sdk, enabled = excluded.enabled
      WHERE releases.apk_sha256 = excluded.apk_sha256`,
-  ).bind(appId, channel, version, versionName, key, link, size, checksum, note, rollout, minSdk, enabled, Date.now()).run();
+  ).bind(appId, channel, version, versionName, "", link, size, checksum, note, rollout, minSdk, enabled, Date.now()).run();
   if (!result.meta.changes) fail(409, "同一版本的文件不可替换，请增加 versionCode");
   return json(null, 201);
 }
 
-async function publishPatch(request: Request, env: Env, appId: string, body: Record<string, unknown>, external: boolean) {
+async function publishPatch(env: Env, appId: string, body: Record<string, unknown>) {
   const channel = identifier(body.channel ?? "release", "channel");
   // Android 补丁版本以 Int 存储；超出范围会在 optInt 解析时截断。
   const target = integer(body.targetVersionCode, "targetVersionCode"), version = integer(body.patchVersion, "patchVersion", 1, 2_147_483_647);
@@ -151,22 +141,20 @@ async function publishPatch(request: Request, env: Env, appId: string, body: Rec
   const rollout = integer(body.rollout ?? 0, "rollout", 0, 100);
   const enabled = flag(body.enabled);
   const note = text(body.note ?? "", "note");
-  const link = external ? httpsUrl(body.patchUrl) : "";
-  let size = external ? integer(body.patchSize ?? 0, "patchSize", 0) : 0;
-  const key = external ? "" : `apps/${appId}/${channel}/patches/${target}/${version}/${checksum}.apk`;
+  const link = httpsUrl(body.patchUrl);
+  const size = integer(body.patchSize ?? 0, "patchSize", 0);
   const existing = await env.DB.prepare(
     "SELECT patch_sha256 FROM patches WHERE app_id = ? AND channel = ? AND target_version_code = ? AND patch_version = ?",
   ).bind(appId, channel, target, version).first<{ patch_sha256: string }>();
   if (existing && existing.patch_sha256 !== checksum) fail(409, "同一补丁的文件不可替换，请增加 patchVersion");
-  if (!external) size = await upload(env.FILES, request, key, checksum);
   const result = await env.DB.prepare(
     `INSERT INTO patches(app_id, channel, target_version_code, patch_version, patch_file, patch_url, patch_size,
        patch_sha256, note, rollout_percent, enabled, published_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(app_id, channel, target_version_code, patch_version) DO UPDATE SET
-       patch_file = CASE WHEN excluded.patch_file = '' THEN patches.patch_file ELSE excluded.patch_file END,
+       patch_file = excluded.patch_file,
        patch_url = excluded.patch_url, patch_size = excluded.patch_size, note = excluded.note, enabled = excluded.enabled
      WHERE patches.patch_sha256 = excluded.patch_sha256`,
-  ).bind(appId, channel, target, version, key, link, size, checksum, note, rollout, enabled, Date.now()).run();
+  ).bind(appId, channel, target, version, "", link, size, checksum, note, rollout, enabled, Date.now()).run();
   if (!result.meta.changes) fail(409, "同一补丁的文件不可替换，请增加 patchVersion");
   return json(null, 201);
 }

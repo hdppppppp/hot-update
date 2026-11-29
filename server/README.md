@@ -1,6 +1,6 @@
 # server · 多应用热更新管理服务
 
-Cloudflare Workers + D1 / R2 为多个 Android App 提供整包更新、DEX 补丁、灰度发布、强制更新和远程配置。
+Cloudflare Workers + D1 为多个 Android App 提供整包更新、DEX 补丁、灰度发布、强制更新和远程配置。
 网页管理后台使用 React 19 + Ant Design 6，由 Vite 8 构建，与 API 一起部署。打开服务根地址即可管理应用，无需另建前端服务。
 
 [部署与完整接口](./DEPLOY.md) · [Android 客户端接入](../hotupdate/README.md)
@@ -13,8 +13,8 @@ Android 客户端只调用公开检查和下载接口，不持有管理令牌。
 后台支持：
 
 - 注册应用、修改显示名称，按应用和渠道分别管理。
-- 上传 APK 或登记 HTTPS 外链，填写版本、说明、最低 Android SDK 和灰度比例。
-- 上传补丁或登记外链，精确选择基线 `versionCode` 与补丁号。
+- 登记整包 HTTPS 外链，填写版本、说明、最低 Android SDK 和灰度比例。
+- 登记补丁 HTTPS 外链，精确选择基线 `versionCode` 与补丁号。
 - 调整整包 / 补丁放量比例、启用或停用发布。
 - 查看并设置渠道的强制更新下限。
 - 查看、写入、删除远程配置，并设置适用版本范围。
@@ -46,7 +46,7 @@ python scripts/github-manifest.py --app-id my-app --package-name com.example.mya
 重投使用原事件携带的资产信息，发布后补传文件不会进入旧事件；清单缺失或元信息错误时须发起新的发布事件 / 新版本，或通过后台手动登记。
 重复事件不会覆盖已由管理员调整的灰度比例或停用状态。
 
-仅支持公开仓库及公开 Release 资产，登记 GitHub 下载直链，不将资产镜像到 R2。
+仅支持公开仓库及公开 Release 资产。客户端直接下载登记的 HTTPS 地址；Workers 不存储或代理文件字节。
 完整清单格式、补丁规则和上传示例见[部署指南中的 GitHub 同步](./DEPLOY.md#github-release-自动同步)。
 
 ## 本地启动
@@ -65,7 +65,7 @@ npm run dev
 
 浏览器打开 `http://localhost:8787`，使用刚配置的令牌登录。
 `dev` / `start` 会先构建 React 页面，再启动 Workers。修改前端后可重新执行 `npm run build:web`，或使用下面的热重载模式。
-本地 D1 / R2 状态保存在忽略提交的 `.wrangler/`，测试使用独立的本地资源，无需 Cloudflare 凭据。
+本地 D1 状态保存在忽略提交的 `.wrangler/`，测试使用独立的本地资源，无需 Cloudflare 凭据。
 
 ```powershell
 npm run verify
@@ -89,7 +89,7 @@ npm run dev:web
 | `npm run typecheck` | Workers 与 React 前端的 TypeScript 类型检查 |
 | `npm run build:web` | 检查前端类型并通过 Vite 构建至 `public/` |
 | `npm run build` | 构建前端、检查 Workers 类型并预演部署，输出至 `dist/`，不部署 |
-| `npm test` | 运行 Workers 本地 D1 / R2 集成测试；单独运行前须先 `npm run build:web` |
+| `npm test` | 运行 Workers 本地 D1 集成测试；单独运行前须先 `npm run build:web` |
 | `npm run verify` | 自动构建前端、预演部署并运行全部测试 |
 | `npm run db:local` / `npm run db:remote` | 应用本地 / 远端 D1 迁移 |
 | `npm run deploy` | 构建 React 页面，一次部署 Workers API 和网页静态资源 |
@@ -106,12 +106,11 @@ npm run dev:web
 | [src/worker/index.ts](./src/worker/index.ts) | Workers HTTP 入口 |
 | [src/worker/admin.ts](./src/worker/admin.ts) | 应用、版本、补丁、渠道策略与配置管理 |
 | [src/worker/github.ts](./src/worker/github.ts) | GitHub Webhook 验签、更新清单同步与投递记录 |
-| [src/worker/files.ts](./src/worker/files.ts) | R2 流式上传与条件 / 分段下载 |
 | [src/worker/protocol.ts](./src/worker/protocol.ts) | 客户端响应类型 |
 | [scripts/github-manifest.py](./scripts/github-manifest.py) | 从宿主 APK / 补丁生成 GitHub Release 发布清单 |
 | [test/worker/](./test/worker/) | Workers 本地集成测试 |
 | [migrations/](./migrations/) | D1 数据库迁移 |
-| [wrangler.jsonc](./wrangler.jsonc) | Workers、静态资源、D1 与 R2 配置 |
+| [wrangler.jsonc](./wrangler.jsonc) | Workers、静态资源与 D1 配置 |
 | [DEPLOY.md](./DEPLOY.md) | Cloudflare 部署与 API 说明 |
 
 修改网页时编辑 [web/](./web/)，不要直接编辑构建生成的 `public/`。`public/`、`dist/` 与本地状态均不提交；本地启动、完整验证和部署命令会自动生成需要的前端资源。
@@ -131,4 +130,5 @@ override val appId = "my-app"
 
 协议字段由 [Workers 入口](./src/worker/index.ts) 与
 [Kotlin AppUpdateApi](../hotupdate/src/main/java/com/taotao/music/update/AppUpdateApi.kt) 共同约定；修改时同步更新两端及测试。
-测试覆盖应用 / 渠道隔离、灰度与强更、基线补丁匹配、配置修订、管理鉴权、SHA 校验及 Range / HEAD / 条件下载。
+整包与补丁通过登记的 HTTPS 地址分发；GitHub Release 资产由客户端直接访问，Workers 不代理下载内容。
+测试覆盖应用 / 渠道隔离、灰度与强更、基线补丁匹配、配置修订、管理鉴权和 SHA 校验。

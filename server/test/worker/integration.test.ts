@@ -69,27 +69,6 @@ async function bootstrap(input: Record<string, string | number> = {}, app = APP)
   return successful<Bootstrap>(await request(`${appPath(app)}/bootstrap?${query}`));
 }
 
-async function sha256(bytes: Uint8Array) {
-  const hash = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-async function bytesText(response: Response) {
-  return new TextDecoder().decode(await response.arrayBuffer());
-}
-
-async function upload(kind: "releases" | "patches", bytes: Uint8Array, query: Record<string, string> = {}, app = APP) {
-  const defaults: Record<string, string> = kind === "releases"
-    ? { versionCode: "2", versionName: "2.0" }
-    : { targetVersionCode: "1", patchVersion: "1" };
-  const params = new URLSearchParams({ ...defaults, rollout: "100", sha256: await sha256(bytes), ...query });
-  return request(`${appPath(app)}/admin/${kind}?${params}`, {
-    method: "POST",
-    headers: { Authorization: "Bearer test-admin", "Content-Type": "application/octet-stream", "Content-Length": String(bytes.byteLength) },
-    body: bytes,
-  });
-}
-
 beforeEach(async () => {
   await reset();
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
@@ -224,15 +203,9 @@ describe("multi-app metadata and update selection", () => {
       targetVersionCode: 1, patchVersion: maximum, percent: 0,
     }));
     expect((await bootstrap()).patch.available).toBe(false);
-    const bytes = new TextEncoder().encode("maximum-patch-version");
-    await successful(await upload("patches", bytes, { channel: "beta", patchVersion: String(maximum) }));
-    const uploaded = await request(`${appPath()}/patch/1/${maximum}?channel=beta`);
-    expect(uploaded.status).toBe(200);
-    expect(new Uint8Array(await uploaded.arrayBuffer())).toEqual(bytes);
     for (const patchVersion of [0, maximum + 1, 4_294_967_297, Number.MAX_SAFE_INTEGER]) {
       const responses = [
         await linkPatch({ patchVersion }),
-        await upload("patches", bytes, { patchVersion: String(patchVersion) }),
         await admin(`${appPath()}/admin/patch-rollout`, { targetVersionCode: 1, patchVersion, percent: 100 }),
         await request(`${appPath()}/patch/1/${patchVersion}`),
       ];
@@ -241,7 +214,6 @@ describe("multi-app metadata and update selection", () => {
         expect((await response.json() as Envelope).message).toContain("patchVersion");
       }
     }
-    expect((await env.FILES.list()).objects).toHaveLength(1);
   });
 
   it("does not force an obsolete version below the minimum after the required release is withdrawn", async () => {
@@ -352,101 +324,35 @@ describe("web administration assets", () => {
   });
 });
 
-describe("real R2 file uploads and downloads", () => {
-  const bytes = new TextEncoder().encode("0123456789abcdef");
-
-  it("streams uploaded APKs and patches without leaking same-version files across apps or channels", async () => {
+describe("external file links without object storage", () => {
+  it("redirects enabled APK and patch downloads to their HTTPS source", async () => {
     await createApp();
-    await createApp("reader");
-    const other = new TextEncoder().encode("reader-artifact");
-    await successful(await upload("releases", bytes));
-    await successful(await upload("releases", other, {}, "reader"));
-    await successful(await upload("patches", bytes, { channel: "beta" }));
-    const music = await bootstrap();
-    const reader = await bootstrap({}, "reader");
-    const beta = await bootstrap({ channel: "beta" });
-    expect(music.update.apkUrl).toContain(`${appPath()}/apk/2`);
-    expect(reader.update.apkUrl).toContain(`${appPath("reader")}/apk/2`);
-    expect(beta.patch.url).toContain(`${appPath()}/patch/1/1`);
-    expect(beta.patch.url).toContain("channel=beta");
-    expect(new Uint8Array(await (await request(music.update.apkUrl!)).arrayBuffer())).toEqual(bytes);
-    expect(new Uint8Array(await (await request(reader.update.apkUrl!)).arrayBuffer())).toEqual(other);
-    expect(new Uint8Array(await (await request(beta.patch.url!)).arrayBuffer())).toEqual(bytes);
-    const missing = await request(`${appPath()}/patch/1/1`);
-    expect(missing.status).toBe(404);
-    await missing.text();
-    const objects = await env.FILES.list();
-    expect(objects.objects).toHaveLength(3);
+    await successful(await linkRelease());
+    await successful(await linkPatch());
+    const apk = await request(`${appPath()}/apk/2`, { redirect: "manual" });
+    expect(apk.status).toBe(302);
+    expect(apk.headers.get("location")).toBe("https://cdn.example.com/app.apk");
+    await apk.arrayBuffer();
+    const patch = await request(`${appPath()}/patch/1/1`, { redirect: "manual" });
+    expect(patch.status).toBe(302);
+    expect(patch.headers.get("location")).toBe("https://cdn.example.com/patch.zip");
+    await patch.arrayBuffer();
   });
 
-  it("supports GET, HEAD, ETag, conditional requests, and safe byte ranges", async () => {
+  it("disables direct binary uploads and reports old object-only rows clearly", async () => {
     await createApp();
-    await successful(await upload("releases", bytes));
-    const url = (await bootstrap()).update.apkUrl!;
-    const full = await request(url);
-    expect(full.status).toBe(200);
-    expect(full.headers.get("content-length")).toBe(String(bytes.length));
-    expect(full.headers.get("accept-ranges")).toBe("bytes");
-    const etag = full.headers.get("etag")!;
-    expect(etag).toMatch(/^".+"$/);
-    expect(await bytesText(full)).toBe("0123456789abcdef");
-
-    const head = await request(url, { method: "HEAD" });
-    expect(head.status).toBe(200);
-    expect(head.headers.get("content-length")).toBe(String(bytes.length));
-    expect(head.headers.get("etag")).toBe(etag);
-    expect(await bytesText(head)).toBe("");
-
-    const cached = await request(url, { headers: { "If-None-Match": etag } });
-    expect(cached.status).toBe(304);
-    expect(await bytesText(cached)).toBe("");
-
-    for (const [range, contentRange, text] of [
-      ["bytes=4-", "bytes 4-15/16", "456789abcdef"],
-      ["bytes=2-5", "bytes 2-5/16", "2345"],
-      ["bytes=13-99", "bytes 13-15/16", "def"],
-      ["bytes=-3", "bytes 13-15/16", "def"],
-    ]) {
-      const partial = await request(url, { headers: { Range: range! } });
-      expect(partial.status).toBe(206);
-      expect(partial.headers.get("content-range")).toBe(contentRange);
-      expect(partial.headers.get("content-length")).toBe(String(text!.length));
-      expect(await bytesText(partial)).toBe(text);
+    for (const kind of ["releases", "patches"]) {
+      const response = await admin(`${appPath()}/admin/${kind}`, {});
+      expect(response.status).toBe(410);
+      expect((await response.json() as Envelope).message).toContain("HTTPS 下载链接");
     }
-    const unsatisfied = await request(url, { headers: { Range: "bytes=16-" } });
-    expect(unsatisfied.status).toBe(416);
-    expect(unsatisfied.headers.get("content-range")).toBe("bytes */16");
-    await unsatisfied.arrayBuffer();
 
-    const matching = await request(url, { headers: { Range: "bytes=4-", "If-Range": etag } });
-    expect(matching.status).toBe(206);
-    expect(await bytesText(matching)).toBe("456789abcdef");
-    const replaced = await request(url, { headers: { Range: "bytes=4-", "If-Range": '"old-version"' } });
-    expect(replaced.status).toBe(200);
-    expect(await bytesText(replaced)).toBe("0123456789abcdef");
-  });
-
-  it("rejects absent or incorrect checksums, unknown lengths, and oversize upload metadata", async () => {
-    await createApp();
-    const absent = await upload("releases", bytes, { sha256: "" });
-    expect(absent.status).toBe(400);
-    await absent.text();
-    const corrupted = await upload("releases", bytes, { sha256: SHA });
-    expect(corrupted.status).toBe(400);
-    await corrupted.text();
-    const unknownLength = await request(`${appPath()}/admin/releases?versionCode=2&versionName=2&sha256=${SHA}`, {
-      method: "POST",
-      headers: { Authorization: "Bearer test-admin" },
-    });
-    expect(unknownLength.status).toBe(411);
-    await unknownLength.text();
-    const oversized = await request(`${appPath()}/admin/releases?versionCode=2&versionName=2&sha256=${SHA}`, {
-      method: "POST",
-      headers: { Authorization: "Bearer test-admin", "Content-Length": String(91 * 1024 * 1024) },
-      body: bytes,
-    });
-    expect(oversized.status).toBe(413);
-    await oversized.text();
-    expect((await env.FILES.list()).objects).toHaveLength(0);
+    await env.DB.prepare(
+      `INSERT INTO releases(app_id, channel, version_code, version_name, apk_file, apk_url, apk_size, apk_sha256, published_at)
+       VALUES(?, 'release', 99, 'legacy', 'legacy.apk', '', 16, ?, ?)`
+    ).bind(APP, SHA, Date.now()).run();
+    const legacy = await request(`${appPath()}/apk/99`);
+    expect(legacy.status).toBe(410);
+    expect((await legacy.json() as Envelope).message).toContain("旧存储文件");
   });
 });

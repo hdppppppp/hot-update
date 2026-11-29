@@ -1,5 +1,4 @@
 import { appAdmin, manageApps } from "./admin.ts";
-import { download } from "./files.ts";
 import { fail, HttpError, httpsUrl, identifier, integer, json, requireAdmin, text } from "./http.ts";
 import type { App, Config, Env, Patch, Release } from "./models.ts";
 import type { BootstrapData } from "./protocol.ts";
@@ -53,7 +52,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     ).bind(appId, channel, version).first<Release>();
     if (!record) fail(404, "版本不存在");
     if (record.apk_url) return redirect(record.apk_url);
-    return download(env.FILES, request, record.apk_file, record.apk_sha256);
+    fail(410, "此版本仅有旧存储文件，已无法下载；请重新发布为 HTTPS 外链");
   }
   const patch = /^patch\/(\d+)\/(\d+)$/.exec(path);
   if (patch) {
@@ -63,7 +62,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     ).bind(appId, channel, target, version).first<Patch>();
     if (!record) fail(404, "补丁不存在");
     if (record.patch_url) return redirect(record.patch_url);
-    return download(env.FILES, request, record.patch_file, record.patch_sha256);
+    fail(410, "此补丁仅有旧存储文件，已无法下载；请重新发布为 HTTPS 外链");
   }
   return fail(404, "接口不存在");
 }

@@ -13,11 +13,8 @@
     {
       "binding": "DB",
       "database_name": "hotupdate",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "676cb79b-3f7a-4ae9-af3d-a99ca9366f3e",
       "migrations_dir": "migrations"
     }
-  ],
-  "r2_buckets": [
-    { "binding": "FILES", "bucket_name": "hotupdate-files" }
   ]
 }

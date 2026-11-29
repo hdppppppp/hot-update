@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { App as AntApp, Alert, Button, ConfigProvider, Empty, Form, Input, InputNumber, Modal, Progress, Segmented, Select, Space, Switch, Table, Tag, Upload, theme as antdTheme } from "antd";
+import { App as AntApp, Alert, Button, ConfigProvider, Empty, Form, Input, InputNumber, Modal, Select, Space, Switch, Table, Tag, theme as antdTheme } from "antd";
 import type { TableColumnsType } from "antd";
 import zhCN from "antd/locale/zh_CN";
-import { ApiError, checksum, https, request, upload } from "./api";
+import { ApiError, https, request } from "./api";
 import { Icon } from "./icons";
 import type { IconName } from "./icons";
 import { useColorTheme } from "./theme";
@@ -157,7 +157,7 @@ function GithubSettings({ app, token, onUnauthorized }: { app: Application; toke
             <div className="github-actions"><Button type="primary" htmlType="submit" loading={saving}>保存配置</Button></div>
           </Form>
           <div className="github-webhook"><label htmlFor="github-webhook-url">Webhook URL</label><div className="github-input-row github-url-row"><Input id="github-webhook-url" aria-label="Webhook URL" readOnly value={webhookUrl} placeholder={loading ? "正在加载…" : "加载配置后生成地址"} /><Button icon={<Icon name="copy" />} disabled={!webhookUrl} onClick={() => void copy(webhookUrl, "Webhook URL")}>复制地址</Button></div></div>
-          <p className="github-note">APK 与补丁使用 GitHub Release 资产直链，不会镜像到 R2。客户端直接从 GitHub 下载，请确认用户网络可访问。</p>
+          <p className="github-note">APK 与补丁使用 GitHub Release 资产直链，Workers 不存储或代理文件。客户端直接从 GitHub 下载，请确认用户网络可访问。</p>
         </div>
       </section>
       <section className="panel github-guide"><div className="panel-head"><h2 className="panel-title">接入步骤</h2></div><div className="github-panel-body">
@@ -187,12 +187,12 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
   const [loading, setLoading] = useState(false); const [loadError, setLoadError] = useState(""); const [refreshing, setRefreshing] = useState(false);
   const [loginBusy, setLoginBusy] = useState(false); const [loginError, setLoginError] = useState("");
   const [editor, setEditor] = useState<Editor | null>(null); const editorRef = useRef<Editor | null>(null); const [form] = Form.useForm<Values>(); const [policyForm] = Form.useForm<{ versionCode: number }>();
-  const [busy, setBusy] = useState(false); const busyRef = useRef(false); const [formError, setFormError] = useState(""); const [source, setSource] = useState("file"); const [file, setFile] = useState<File>(); const [progress, setProgress] = useState<{ phase: string; percent: number } | null>(null); const [policyBusy, setPolicyBusy] = useState(false);
-  const epoch = useRef(0); const appsEpoch = useRef(0); const controller = useRef<AbortController | null>(null); const uploads = useRef(new Set<XMLHttpRequest>());
+  const [busy, setBusy] = useState(false); const busyRef = useRef(false); const [formError, setFormError] = useState(""); const [policyBusy, setPolicyBusy] = useState(false);
+  const epoch = useRef(0); const appsEpoch = useRef(0); const controller = useRef<AbortController | null>(null);
   const currentApp = apps.find((app) => app.app_id === appId); const info = views[view];
 
   const logout = useCallback((reason = "") => {
-    controller.current?.abort(); epoch.current++; appsEpoch.current++; for (const xhr of uploads.current) xhr.abort(); uploads.current.clear();
+    controller.current?.abort(); epoch.current++; appsEpoch.current++;
     tokenRef.current = ""; scopeRef.current = { appId: "", channel: "release", token: "", name: "" }; appsRef.current = []; editorRef.current = null; busyRef.current = false;
     setToken(""); setApps([]); setAppId(""); setChannel("release"); setChannelInput(""); setReleases([]); setPatches([]); setConfigs([]); setPolicy({ minSupportedVersionCode: 0, configVersion: 0 }); setEditor(null); setBusy(false); setLoading(false); setLoadError(""); setLoginError(reason); setMobileOpen(false); message.destroy();
   }, [message]);
@@ -229,7 +229,7 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
   }, [auth, policyForm]);
   useEffect(() => { if (token && appId) void loadScope(); }, [token, appId, channel, loadScope]);
   useEffect(() => { document.title = `${token ? info.title : "管理员登录"} · 热更新控制台`; }, [info.title, token]);
-  useEffect(() => () => { controller.current?.abort(); for (const xhr of uploads.current) xhr.abort(); }, []);
+  useEffect(() => () => { controller.current?.abort(); }, []);
   useEffect(() => { const query = matchMedia("(max-width: 760px)"); const update = () => { setIsMobile(query.matches); if (!query.matches) setMobileOpen(false); }; query.addEventListener("change", update); return () => query.removeEventListener("change", update); }, []);
   useEffect(() => {
     if (!mobileOpen || !isMobile) return;
@@ -274,7 +274,7 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
   };
 
   function openEditor(next: Omit<Editor, "scope"> | Editor) {
-    const item = { ...next, scope: { ...scopeRef.current } } as Editor; editorRef.current = item; setEditor(item); setFormError(""); setSource("file"); setFile(undefined); setProgress(null); form.resetFields();
+    const item = { ...next, scope: { ...scopeRef.current } } as Editor; editorRef.current = item; setEditor(item); setFormError(""); form.resetFields();
     if (item.kind === "app") form.setFieldsValue({ name: item.record?.name, appId: item.record?.app_id, packageName: item.record?.package_name });
     else if (item.kind === "publication") form.setFieldsValue({ rollout: 0, minSdk: 24, size: 0 });
     else if (item.kind === "edit-release") form.setFieldsValue({ note: item.record.release_note, apkUrl: item.record.apk_url });
@@ -294,20 +294,10 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
         const body: Record<string, unknown> = { rollout: values.rollout, note: values.note || "" };
         if (item.patch) { body.targetVersionCode = values.targetVersionCode; body.patchVersion = values.patchVersion; }
         else { body.versionCode = values.versionCode; body.versionName = values.versionName.trim(); body.minSdk = values.minSdk; }
-        if (source === "link") {
-          body.sha256 = values.sha256;
-          if (item.patch) { body.patchUrl = https(values.url); body.patchSize = values.size || 0; }
-          else { body.apkUrl = https(values.url); body.apkSize = values.size || 0; body.releaseNote = body.note; delete body.note; }
-          await post(scope, item.patch ? "patches/link" : "releases/link", body);
-        } else {
-          if (!file?.size) throw new Error("请选择非空的安装包或补丁文件。"); if (file.size > 90 * 1024 * 1024) throw new Error("直接上传最多 90 MiB，更大文件请使用 HTTPS 外链。");
-          setProgress({ phase: "正在计算 SHA-256…", percent: 0 }); body.sha256 = await checksum(file);
-          if (editorRef.current !== item || scope.token !== tokenRef.current) throw new Error("当前会话已结束。");
-          const query = new URLSearchParams(Object.entries({ ...body, channel: scope.channel }).map(([key, value]) => [key, String(value)]));
-          if (new TextEncoder().encode(`${appPath(scope, item.patch ? "patches" : "releases")}?${query}`).length > 15_000) throw new Error("更新说明编码后过长，请缩短说明后重试，或改用 HTTPS 外链登记。");
-          setProgress({ phase: "正在上传文件…", percent: 0 });
-          await upload(scope.token, `${appPath(scope, item.patch ? "patches" : "releases")}?${query}`, file, (percent) => { if (editorRef.current === item) setProgress({ phase: percent === 100 ? "上传完成，正在校验并登记…" : "正在上传文件…", percent }); }, (xhr) => uploads.current.add(xhr), (xhr) => uploads.current.delete(xhr));
-        }
+        body.sha256 = values.sha256;
+        if (item.patch) { body.patchUrl = https(values.url); body.patchSize = values.size || 0; }
+        else { body.apkUrl = https(values.url); body.apkSize = values.size || 0; body.releaseNote = body.note; delete body.note; }
+        await post(scope, item.patch ? "patches/link" : "releases/link", body);
       } else if (item.kind === "edit-release") await post(scope, "releases/edit", { versionCode: item.record.version_code, releaseNote: values.note || "", apkUrl: values.apkUrl ? https(values.apkUrl) : "" });
       else if (item.kind === "rollout" || item.kind === "toggle") {
         const identity = item.patch ? { targetVersionCode: (item.record as Patch).target_version_code, patchVersion: (item.record as Patch).patch_version } : { versionCode: (item.record as Release).version_code };
@@ -338,13 +328,13 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
   const releaseColumns: TableColumnsType<Release> = [
     { title: "版本", key: "version", width: 245, render: (_, record) => <><div className="cell-primary">{record.version_name} <Tag className="mono">{record.version_code}</Tag></div><div className="cell-secondary truncate" title={record.release_note}>{record.release_note || "暂无更新说明"}</div></> },
     { title: "发布状态", width: 118, render: (_, record) => status(record) }, { title: "放量", dataIndex: "rollout_percent", width: 85, render: rolloutCell },
-    { title: "文件", width: 140, render: (_, record) => <><div className="cell-primary">{sizeText(record.apk_size)}</div><div className="cell-secondary">{record.apk_url ? "HTTPS 外链" : "R2 存储"} · SDK {record.min_sdk}+</div></> },
+    { title: "文件", width: 140, render: (_, record) => <><div className="cell-primary">{sizeText(record.apk_size)}</div><div className="cell-secondary">{record.apk_url ? "HTTPS 下载" : "需重新登记下载地址"} · SDK {record.min_sdk}+</div></> },
     { title: "发布时间", dataIndex: "published_at", width: 135, render: (value: number) => <span className="cell-secondary nowrap">{dateText(value)}</span> }, { title: "操作", key: "actions", width: 192, render: (_, record) => rowActions(record, false) },
   ];
   const patchColumns: TableColumnsType<Patch> = [
     { title: "补丁", width: 240, render: (_, record) => <><div className="cell-primary">补丁 #{record.patch_version}</div><div className="cell-secondary truncate" title={record.note}>{record.note || "暂无补丁说明"}</div></> },
     { title: "目标版本", dataIndex: "target_version_code", width: 115, render: (value: number) => <Tag className="mono">{value}</Tag> }, { title: "发布状态", width: 118, render: (_, record) => status(record) }, { title: "放量", dataIndex: "rollout_percent", width: 85, render: rolloutCell },
-    { title: "文件", width: 130, render: (_, record) => <><div className="cell-primary">{sizeText(record.patch_size)}</div><div className="cell-secondary">{record.patch_url ? "HTTPS 外链" : "R2 存储"}</div></> }, { title: "操作", width: 145, render: (_, record) => rowActions(record, true) },
+    { title: "文件", width: 130, render: (_, record) => <><div className="cell-primary">{sizeText(record.patch_size)}</div><div className="cell-secondary">{record.patch_url ? "HTTPS 下载" : "需重新登记下载地址"}</div></> }, { title: "操作", width: 145, render: (_, record) => rowActions(record, true) },
   ];
   const configColumns: TableColumnsType<Config> = [
     { title: "配置键", dataIndex: "key", width: 230, render: (value: string) => <span className="mono cell-primary">{value}</span> }, { title: "配置值", dataIndex: "value", render: (value: string) => <div className="config-value">{value}</div> },
@@ -354,7 +344,7 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
 
   const brand = <><span className="brand-symbol"><Icon name="logo" /></span><span className="brand-copy">热更新<span className="brand-subtitle">管理控制台</span></span></>;
   const empty = (title: string, description: string, action?: string) => <div className="empty-state"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={<><h3>{title}</h3><p>{description}</p></>}>{action && <Button onClick={primary}>{action}</Button>}</Empty></div>;
-  const tableEmpty = loadError ? empty("暂时无法加载", "请检查连接后点击右上方刷新重试。") : !appId ? <div className="empty-state"><Empty description="先注册一个应用，开启第一次发布"><Button onClick={() => openEditor({ kind: "app" } as Editor)}>注册应用</Button></Empty></div> : view === "releases" ? empty("还没有发布版本", "上传一个安装包，或登记已有的 HTTPS 下载地址。", "发布第一个版本") : view === "patches" ? empty("还没有热修补丁", "为已发布的基线版本上传修复补丁。", "发布第一个补丁") : empty("配置项从这里开始", "添加配置键，按需要指定生效的客户端版本范围。", "新增配置");
+  const tableEmpty = loadError ? empty("暂时无法加载", "请检查连接后点击右上方刷新重试。") : !appId ? <div className="empty-state"><Empty description="先注册一个应用，开启第一次发布"><Button onClick={() => openEditor({ kind: "app" } as Editor)}>注册应用</Button></Empty></div> : view === "releases" ? empty("还没有发布版本", "通过 GitHub Release Webhook 自动同步，或登记已有的 HTTPS 下载地址。", "发布第一个版本") : view === "patches" ? empty("还没有热修补丁", "通过 GitHub Release Webhook 自动同步，或登记已有的 HTTPS 下载地址。", "发布第一个补丁") : empty("配置项从这里开始", "添加配置键，按需要指定生效的客户端版本范围。", "新增配置");
 
   if (!token) return <section className="login-view" aria-labelledby="login-title">
     <div className="login-theme-switcher"><ThemeControl value={colorTheme.preference} onChange={colorTheme.select} /></div>
@@ -401,13 +391,13 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
     </main>
     <Modal open={Boolean(editor)} title={<div><p className="eyebrow dialog-context">{editor?.kind === "app" ? "应用管理" : `${editor?.scope.name || ""} / ${editor?.scope.channel || ""}`}</p>{editorTitle}</div>} width={editor?.kind === "publication" ? 680 : 560} forceRender onCancel={closeEditor} onOk={() => form.submit()} okText={editor?.kind === "publication" ? "确认发布" : destructive ? "确认操作" : "保存"} confirmLoading={busy} closable={!busy} maskClosable={!busy} keyboard={!busy} cancelButtonProps={{ disabled: busy }} okButtonProps={{ danger: destructive }}><Form form={form} layout="vertical" requiredMark={false} onFinish={submitEditor} disabled={busy}>
       {editor?.kind === "app" && <><Form.Item name="name" label="应用名称" rules={[{ required: true, whitespace: true, max: 128, message: "请输入 1–128 字的应用名称" }]}><Input placeholder="例如：我的音乐" autoFocus /></Form.Item><Form.Item name="appId" label="应用标识 appId" extra="创建后不可变更。使用 1–64 位小写字母、数字、点、下划线或连字符。" rules={[{ required: true, pattern: identifier, message: "标识首位为字母或数字，仅允许小写字母、数字、点、下划线和连字符" }]}><Input readOnly={Boolean(editor.record)} maxLength={64} placeholder="my-app" /></Form.Item><Form.Item name="packageName" label="Android 包名" extra="包名与应用标识绑定，创建后不可变更。" rules={[{ required: true, pattern: /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/, max: 255, message: "请输入有效的 Android 包名" }]}><Input readOnly={Boolean(editor.record)} placeholder="com.example.myapp" /></Form.Item></>}
-      {editor?.kind === "publication" && <><Segmented block options={[{ label: "上传文件", value: "file" }, { label: "HTTPS 外链", value: "link" }]} value={source} onChange={(value) => setSource(String(value))} disabled={busy} className="source-segmented" /><div className="form-grid two">{editor.patch ? <><Form.Item name="targetVersionCode" label="目标 versionCode" extra="须与客户端当前整包版本一致" rules={[integerRule()]}><InputNumber aria-label="目标 versionCode" min={1} precision={0} /></Form.Item><Form.Item name="patchVersion" label="补丁版本号" extra="同一目标版本内递增" rules={[integerRule(1, 2147483647)]}><InputNumber aria-label="补丁版本号" min={1} max={2147483647} precision={0} /></Form.Item></> : <><Form.Item name="versionCode" label="版本号 versionCode" rules={[integerRule()]}><InputNumber aria-label="版本号 versionCode" min={1} precision={0} /></Form.Item><Form.Item name="versionName" label="版本名称" rules={[{ required: true, whitespace: true, max: 128 }]}><Input placeholder="1.0.0" /></Form.Item><Form.Item name="minSdk" label="最低 Android SDK" rules={[integerRule(1, 10000)]}><InputNumber aria-label="最低 Android SDK" min={1} max={10000} precision={0} /></Form.Item></>}<Form.Item name="rollout" label="初始放量（%）" extra="建议先保持 0%，验证后再放量。" rules={[integerRule(0, 100)]}><InputNumber aria-label="初始放量" min={0} max={100} precision={0} /></Form.Item></div>{source === "file" ? <Form.Item label={editor.patch ? "补丁文件" : "APK 文件"} extra="直接上传最大 90 MiB，浏览器自动计算 SHA-256。"><Upload.Dragger accept={editor.patch ? ".apk,.zip,.dex,.jar" : ".apk"} multiple={false} maxCount={1} disabled={busy} fileList={file ? [{ uid: "selected", name: file.name, size: file.size }] : []} beforeUpload={(next) => { if (!next.size || next.size > 90 * 1024 * 1024) { void message.error("请选择非空且不超过 90 MiB 的文件，更大文件请用 HTTPS 外链。"); return Upload.LIST_IGNORE; } setFile(next); return false; }} onRemove={() => { setFile(undefined); return true; }}><div className="upload-glyph"><Icon name="upload" /></div><p className="ant-upload-text">点击或拖拽{editor.patch ? "补丁" : "安装包"}到这里</p><p className="ant-upload-hint">{file ? `${file.name} · ${sizeText(file.size)}` : "文件将安全写入 R2 对象存储"}</p></Upload.Dragger></Form.Item> : <><Form.Item name="url" label="HTTPS 下载地址" rules={[{ required: true, type: "url" }]} preserve={false}><Input placeholder="https://cdn.example.com/app.apk" maxLength={4096} /></Form.Item><Form.Item name="sha256" label="SHA-256" rules={[{ required: true, pattern: /^[a-fA-F0-9]{64}$/, message: "请输入 64 位十六进制校验值" }]} preserve={false}><Input className="mono" maxLength={64} placeholder="64 位十六进制校验值" /></Form.Item><Form.Item name="size" label="文件大小（字节）" extra="未知可保留 0。" rules={[integerRule(0)]}><InputNumber aria-label="文件大小（字节）" min={0} precision={0} /></Form.Item></>}<Form.Item name="note" label={editor.patch ? "补丁说明" : "更新说明"} rules={[{ max: 16384 }]}><Input.TextArea rows={4} placeholder="向使用者说明本次更新内容" /></Form.Item><p className="hint">{editor.patch ? "补丁需要与基线 APK 的插桩配置匹配。" : "同一版本的文件内容不可替换，更新内容时请递增版本号。"}</p></>}
-      {editor?.kind === "edit-release" && <><Form.Item name="note" label="更新说明" rules={[{ max: 16384 }]}><Input.TextArea rows={4} /></Form.Item><Form.Item name="apkUrl" label="下载外链" extra={editor.record.apk_file ? "留空使用已上传的 R2 安装包，外链内容须与原文件 SHA-256 一致。" : "此版本仅有外链，不能清空。外链内容须与原文件 SHA-256 一致。"} rules={[{ required: !editor.record.apk_file }, { type: "url" }]}><Input maxLength={4096} /></Form.Item></>}
+      {editor?.kind === "publication" && <><div className="form-grid two">{editor.patch ? <><Form.Item name="targetVersionCode" label="目标 versionCode" extra="须与客户端当前整包版本一致" rules={[integerRule()]}><InputNumber aria-label="目标 versionCode" min={1} precision={0} /></Form.Item><Form.Item name="patchVersion" label="补丁版本号" extra="同一目标版本内递增" rules={[integerRule(1, 2147483647)]}><InputNumber aria-label="补丁版本号" min={1} max={2147483647} precision={0} /></Form.Item></> : <><Form.Item name="versionCode" label="版本号 versionCode" rules={[integerRule()]}><InputNumber aria-label="版本号 versionCode" min={1} precision={0} /></Form.Item><Form.Item name="versionName" label="版本名称" rules={[{ required: true, whitespace: true, max: 128 }]}><Input placeholder="1.0.0" /></Form.Item><Form.Item name="minSdk" label="最低 Android SDK" rules={[integerRule(1, 10000)]}><InputNumber aria-label="最低 Android SDK" min={1} max={10000} precision={0} /></Form.Item></>}<Form.Item name="rollout" label="初始放量（%）" extra="建议先保持 0%，验证后再放量。" rules={[integerRule(0, 100)]}><InputNumber aria-label="初始放量" min={0} max={100} precision={0} /></Form.Item></div><><Form.Item name="url" label="HTTPS 下载地址" rules={[{ required: true, type: "url" }]} preserve={false}><Input placeholder="https://cdn.example.com/app.apk" maxLength={4096} /></Form.Item><Form.Item name="sha256" label="SHA-256" rules={[{ required: true, pattern: /^[a-fA-F0-9]{64}$/, message: "请输入 64 位十六进制校验值" }]} preserve={false}><Input className="mono" maxLength={64} placeholder="64 位十六进制校验值" /></Form.Item><Form.Item name="size" label="文件大小（字节）" extra="未知可保留 0。" rules={[integerRule(0)]}><InputNumber aria-label="文件大小（字节）" min={0} precision={0} /></Form.Item></><Form.Item name="note" label={editor.patch ? "补丁说明" : "更新说明"} rules={[{ max: 16384 }]}><Input.TextArea rows={4} placeholder="向使用者说明本次更新内容" /></Form.Item><p className="hint">{editor.patch ? "补丁需要与基线 APK 的插桩配置匹配。" : "同一版本的文件内容不可替换，更新内容时请递增版本号。"}</p></>}
+      {editor?.kind === "edit-release" && <><Form.Item name="note" label="更新说明" rules={[{ max: 16384 }]}><Input.TextArea rows={4} /></Form.Item><Form.Item name="apkUrl" label="下载外链" extra="此版本的下载地址不能清空；外链内容须与原文件 SHA-256 一致。" rules={[{ required: true }, { type: "url" }]}><Input maxLength={4096} /></Form.Item></>}
       {editor?.kind === "rollout" && <><p className="muted">同一设备稳定命中灰度。100% 表示向所有符合条件的客户端发布。</p><Form.Item name="percent" label="放量比例（%）" rules={[integerRule(0, 100)]}><InputNumber aria-label="放量比例" min={0} max={100} precision={0} /></Form.Item><Form.Item name="enabled" label="发布状态"><Select suffixIcon={<Icon name="chevronDown" />} options={[{ label: "启用，可向客户端下发", value: "true" }, { label: "停用，停止下发", value: "false" }]} /></Form.Item></>}
-      {editor?.kind === "toggle" && <><p>{editor.record.enabled ? "停用后将停止下发，并阻止通过当前服务下载 R2 文件。" : "启用后，符合放量条件的客户端可获取此发布。"}</p>{Boolean(editor.record.enabled) && <Alert type="warning" showIcon title="已下载或已生效的补丁，以及已公布的外链无法撤回。" />}</>}
+      {editor?.kind === "toggle" && <><p>{editor.record.enabled ? "停用后将停止向客户端下发此发布。" : "启用后，符合放量条件的客户端可获取此发布。"}</p>{Boolean(editor.record.enabled) && <Alert type="warning" showIcon title="已下载或已生效的补丁，以及已公布的外链无法撤回。" />}</>}
       {editor?.kind === "config" && <><Form.Item name="key" label="配置键" rules={[{ required: true, whitespace: true, max: 128 }]}><Input readOnly={Boolean(editor.record)} placeholder="例如：notice" /></Form.Item><Form.Item name="value" label="配置值" extra="按字符串原样保存。JSON 可直接粘贴，客户端按约定解析。" rules={[{ max: 16384 }]}><Input.TextArea rows={4} /></Form.Item><div className="form-grid two"><Form.Item name="minVersionCode" label="最低 versionCode"><InputNumber aria-label="最低 versionCode" min={0} precision={0} placeholder="不限" /></Form.Item><Form.Item name="maxVersionCode" label="最高 versionCode"><InputNumber aria-label="最高 versionCode" min={0} precision={0} placeholder="不限" /></Form.Item></div></>}
       {editor?.kind === "delete-config" && <><p>确认删除 <strong className="mono">{editor.record.key}</strong>？</p><p className="muted">下一次同步时，该配置将从符合条件的客户端缓存中移除。</p></>}
-      {progress && <div className="upload-progress"><p>{progress.phase}</p><Progress percent={progress.percent} status={busy ? "active" : "normal"} /></div>}{formError && <Alert type="error" showIcon title={formError} className="form-alert" />}
+      {formError && <Alert type="error" showIcon title={formError} className="form-alert" />}
     </Form></Modal>
   </div>;
 }

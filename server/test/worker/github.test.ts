@@ -225,7 +225,6 @@ describe("GitHub Release webhook synchronization", () => {
     expect((await configuration()).deliveries).toEqual(expect.arrayContaining([
       expect.objectContaining({ deliveryId, releaseTag: "v2.0.0", status: "synced" }),
     ]));
-    expect((await env.FILES.list()).objects).toHaveLength(0);
   });
 
   it("rejects absent, malformed, incorrect, or body-mismatched HMAC signatures before fetching", async () => {

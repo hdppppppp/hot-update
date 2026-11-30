@@ -60,18 +60,18 @@ export async function appAdmin(request: Request, env: Env, appId: string, path: 
       const versionCode = integer(body.versionCode, "versionCode");
       const percent = integer(body.percent, "percent", 0, 100);
       const enabled = body.enabled === undefined ? null : flag(body.enabled);
-      await changed(env.DB.prepare(
+      await changed(env.DB, env.DB.prepare(
         "UPDATE releases SET rollout_percent = ?, enabled = COALESCE(?, enabled) WHERE app_id = ? AND channel = ? AND version_code = ?",
-      ).bind(percent, enabled, appId, channel, versionCode));
+      ).bind(percent, enabled, appId, channel, versionCode), appId, channel);
       return json(null);
     }
     case "patch-rollout": {
       const target = integer(body.targetVersionCode, "targetVersionCode"), version = integer(body.patchVersion, "patchVersion", 1, 2_147_483_647);
       const percent = integer(body.percent, "percent", 0, 100);
       const enabled = body.enabled === undefined ? null : flag(body.enabled);
-      await changed(env.DB.prepare(
+      await changed(env.DB, env.DB.prepare(
         "UPDATE patches SET rollout_percent = ?, enabled = COALESCE(?, enabled) WHERE app_id = ? AND channel = ? AND target_version_code = ? AND patch_version = ?",
-      ).bind(percent, enabled, appId, channel, target, version));
+      ).bind(percent, enabled, appId, channel, target, version), appId, channel);
       return json(null);
     }
     case "min-version": {
@@ -83,8 +83,10 @@ export async function appAdmin(request: Request, env: Env, appId: string, path: 
         if (!available) fail(409, "设置强更下限前，须先发布并全量放开满足下限的整包");
       }
       await env.DB.prepare(
-        `INSERT INTO channels(app_id, channel, min_supported_version_code) VALUES(?, ?, ?)
-         ON CONFLICT(app_id, channel) DO UPDATE SET min_supported_version_code = excluded.min_supported_version_code`,
+        `INSERT INTO channels(app_id, channel, min_supported_version_code, update_version) VALUES(?, ?, ?, 1)
+         ON CONFLICT(app_id, channel) DO UPDATE SET
+           min_supported_version_code = excluded.min_supported_version_code,
+           update_version = channels.update_version + 1`,
       ).bind(appId, channel, version).run();
       return json(null);
     }
@@ -97,9 +99,12 @@ export async function appAdmin(request: Request, env: Env, appId: string, path: 
       const note = body.releaseNote === undefined ? record.release_note : text(body.releaseNote, "releaseNote");
       const link = body.apkUrl === undefined ? record.apk_url : body.apkUrl === "" ? "" : httpsUrl(body.apkUrl);
       if (!link) fail(400, "下载地址不能为空");
-      await env.DB.prepare(
-        "UPDATE releases SET release_note = ?, apk_url = ? WHERE app_id = ? AND channel = ? AND version_code = ?",
-      ).bind(note, link, appId, channel, version).run();
+      await env.DB.batch([
+        env.DB.prepare(
+          "UPDATE releases SET release_note = ?, apk_url = ? WHERE app_id = ? AND channel = ? AND version_code = ?",
+        ).bind(note, link, appId, channel, version),
+        bumpUpdateVersion(env.DB, appId, channel),
+      ]);
       return json(null);
     }
     case "config": return setConfig(env.DB, appId, channel, body);
@@ -123,16 +128,19 @@ async function publishRelease(env: Env, appId: string, body: Record<string, unkn
     "SELECT apk_sha256 FROM releases WHERE app_id = ? AND channel = ? AND version_code = ?",
   ).bind(appId, channel, version).first<{ apk_sha256: string }>();
   if (existing && existing.apk_sha256 !== checksum) fail(409, "同一版本的文件不可替换，请增加 versionCode");
-  const result = await env.DB.prepare(
-    `INSERT INTO releases(app_id, channel, version_code, version_name, apk_file, apk_url, apk_size, apk_sha256,
-       release_note, rollout_percent, min_sdk, enabled, published_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(app_id, channel, version_code) DO UPDATE SET
-       version_name = excluded.version_name, apk_file = excluded.apk_file,
-       apk_url = excluded.apk_url, apk_size = excluded.apk_size, release_note = excluded.release_note,
-       min_sdk = excluded.min_sdk, enabled = excluded.enabled
-     WHERE releases.apk_sha256 = excluded.apk_sha256`,
-  ).bind(appId, channel, version, versionName, "", link, size, checksum, note, rollout, minSdk, enabled, Date.now()).run();
-  if (!result.meta.changes) fail(409, "同一版本的文件不可替换，请增加 versionCode");
+  const result = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO releases(app_id, channel, version_code, version_name, apk_file, apk_url, apk_size, apk_sha256,
+         release_note, rollout_percent, min_sdk, enabled, published_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(app_id, channel, version_code) DO UPDATE SET
+         version_name = excluded.version_name, apk_file = excluded.apk_file,
+         apk_url = excluded.apk_url, apk_size = excluded.apk_size, release_note = excluded.release_note,
+         min_sdk = excluded.min_sdk, enabled = excluded.enabled
+       WHERE releases.apk_sha256 = excluded.apk_sha256`,
+    ).bind(appId, channel, version, versionName, "", link, size, checksum, note, rollout, minSdk, enabled, Date.now()),
+    bumpUpdateVersion(env.DB, appId, channel),
+  ]);
+  if (!result[0]?.meta.changes) fail(409, "同一版本的文件不可替换，请增加 versionCode");
   return json(null, 201);
 }
 
@@ -150,15 +158,18 @@ async function publishPatch(env: Env, appId: string, body: Record<string, unknow
     "SELECT patch_sha256 FROM patches WHERE app_id = ? AND channel = ? AND target_version_code = ? AND patch_version = ?",
   ).bind(appId, channel, target, version).first<{ patch_sha256: string }>();
   if (existing && existing.patch_sha256 !== checksum) fail(409, "同一补丁的文件不可替换，请增加 patchVersion");
-  const result = await env.DB.prepare(
-    `INSERT INTO patches(app_id, channel, target_version_code, patch_version, patch_file, patch_url, patch_size,
-       patch_sha256, note, rollout_percent, enabled, published_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(app_id, channel, target_version_code, patch_version) DO UPDATE SET
-       patch_file = excluded.patch_file,
-       patch_url = excluded.patch_url, patch_size = excluded.patch_size, note = excluded.note, enabled = excluded.enabled
-     WHERE patches.patch_sha256 = excluded.patch_sha256`,
-  ).bind(appId, channel, target, version, "", link, size, checksum, note, rollout, enabled, Date.now()).run();
-  if (!result.meta.changes) fail(409, "同一补丁的文件不可替换，请增加 patchVersion");
+  const result = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO patches(app_id, channel, target_version_code, patch_version, patch_file, patch_url, patch_size,
+         patch_sha256, note, rollout_percent, enabled, published_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(app_id, channel, target_version_code, patch_version) DO UPDATE SET
+         patch_file = excluded.patch_file,
+         patch_url = excluded.patch_url, patch_size = excluded.patch_size, note = excluded.note, enabled = excluded.enabled
+       WHERE patches.patch_sha256 = excluded.patch_sha256`,
+    ).bind(appId, channel, target, version, "", link, size, checksum, note, rollout, enabled, Date.now()),
+    bumpUpdateVersion(env.DB, appId, channel),
+  ]);
+  if (!result[0]?.meta.changes) fail(409, "同一补丁的文件不可替换，请增加 patchVersion");
   return json(null, 201);
 }
 
@@ -179,14 +190,23 @@ async function setConfig(db: D1Database, appId: string, channel: string, body: R
   await db.batch([
     update,
     db.prepare(
-      `INSERT INTO channels(app_id, channel, config_version) VALUES(?, ?, 1)
-       ON CONFLICT(app_id, channel) DO UPDATE SET config_version = channels.config_version + 1`,
+      `INSERT INTO channels(app_id, channel, config_version, update_version) VALUES(?, ?, 1, 1)
+       ON CONFLICT(app_id, channel) DO UPDATE SET
+         config_version = channels.config_version + 1,
+         update_version = channels.update_version + 1`,
     ).bind(appId, channel),
   ]);
   return json(null);
 }
 
-async function changed(statement: D1PreparedStatement) {
-  const result = await statement.run();
-  if (!result.meta.changes) fail(404, "版本或补丁不存在");
+function bumpUpdateVersion(db: D1Database, appId: string, channel: string) {
+  return db.prepare(
+    `INSERT INTO channels(app_id, channel, update_version) VALUES(?, ?, 1)
+     ON CONFLICT(app_id, channel) DO UPDATE SET update_version = channels.update_version + 1`,
+  ).bind(appId, channel);
+}
+
+async function changed(db: D1Database, statement: D1PreparedStatement, appId: string, channel: string) {
+  const result = await db.batch([statement, bumpUpdateVersion(db, appId, channel)]);
+  if (!result[0]?.meta.changes) fail(404, "版本或补丁不存在");
 }

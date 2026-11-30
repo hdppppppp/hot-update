@@ -3,6 +3,17 @@
   "name": "hotupdate",
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "routes": [
+    {
+      "pattern": "hotcdn.dpdns.org",
+      "custom_domain": true
+    },
+    {
+      "pattern": "hotdata.dpdns.org",
+      "custom_domain": true
+    }
+  ],
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
@@ -15,6 +26,12 @@
       "database_name": "hotupdate",
       "database_id": "676cb79b-3f7a-4ae9-af3d-a99ca9366f3e",
       "migrations_dir": "migrations"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "UPDATE_CACHE",
+      "id": "a027c128a2de457293a092db37ebce24"
     }
   ]
 }

@@ -203,6 +203,9 @@ describe("GitHub Release webhook configuration", () => {
 describe("GitHub Release webhook synchronization", () => {
   it("verifies the original UTF-8 bytes and synchronizes APK and exact-base patch descriptors", async () => {
     await configure();
+    const cachedBeforePublish = await request(`${base()}/bootstrap?versionCode=1&sdk=35&deviceId=test-device`);
+    expect((await success<{ update: { available: boolean } }>(cachedBeforePublish)).update.available).toBe(false);
+    expect(await env.UPDATE_CACHE.get("bootstrap:v1:music:release:0")).not.toBeNull();
     const item = await publication();
     const fetch = upstream(item);
     const raw = JSON.stringify(item.event, null, 2).replace(/\n/g, "\r\n") + "\r\n";
@@ -220,6 +223,7 @@ describe("GitHub Release webhook synchronization", () => {
     const bootstrap = await success<{ update: { available: boolean; versionCode?: number }; patch: { available: boolean } }>(
       await request(`${base()}/bootstrap?versionCode=1&sdk=35&deviceId=test-device`),
     );
+    expect(await env.UPDATE_CACHE.get("bootstrap:v1:music:release:1")).not.toBeNull();
     expect(bootstrap.update).toMatchObject({ available: true, versionCode: 2 });
     expect(bootstrap.patch.available).toBe(false);
     expect((await configuration()).deliveries).toEqual(expect.arrayContaining([

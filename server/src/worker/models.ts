@@ -1,6 +1,7 @@
 export interface Env {
   DB: D1Database;
   ASSETS: Fetcher;
+  UPDATE_CACHE?: KVNamespace;
   ADMIN_TOKEN?: string;
   /** 可选自定义下载域名；不配置时取当前请求 origin。 */
   PUBLIC_ENDPOINT?: string;

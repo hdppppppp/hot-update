@@ -75,6 +75,23 @@ beforeEach(async () => {
 });
 
 describe("multi-app metadata and update selection", () => {
+  it("uses KV snapshots and refreshes them after release and config changes", async () => {
+    await createApp();
+    await successful(await linkRelease({ rollout: 100 }));
+
+    expect((await bootstrap()).update).toMatchObject({ available: true, versionCode: 2 });
+    expect(await env.UPDATE_CACHE.get("bootstrap:v1:music:release:1")).not.toBeNull();
+
+    await successful(await admin(`${appPath()}/admin/rollout`, { versionCode: 2, percent: 100, enabled: false }));
+    expect((await bootstrap()).update.available).toBe(false);
+    expect(await env.UPDATE_CACHE.get("bootstrap:v1:music:release:2")).not.toBeNull();
+
+    await successful(await admin(`${appPath()}/admin/config`, { key: "feature", value: "on" }));
+    expect((await bootstrap()).config).toEqual({ feature: "on" });
+    await successful(await admin(`${appPath()}/admin/config`, { key: "feature", value: null }));
+    expect((await bootstrap()).config).toEqual({});
+  });
+
   it("generates an appId when registering an application without one", async () => {
     const generated = await successful<{ app_id: string }>(await admin("/api/v1/admin/apps", {
       name: "Generated app", packageName: "com.example.generated",

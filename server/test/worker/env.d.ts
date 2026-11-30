@@ -6,6 +6,7 @@ declare global {
     interface Env {
       DB: D1Database;
       ASSETS: Fetcher;
+      UPDATE_CACHE: KVNamespace;
       ADMIN_TOKEN: string;
       TEST_MIGRATIONS: D1Migration[];
     }

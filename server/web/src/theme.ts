@@ -23,7 +23,7 @@ export function useColorTheme() {
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = resolved;
     document.documentElement.style.colorScheme = resolved;
-    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", resolved === "dark" ? "#0b1220" : "#f4f6fa");
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", resolved === "dark" ? "#111815" : "#f5f6f3");
   }, [resolved]);
   const select = (value: ThemePreference) => {
     setPreference(value);

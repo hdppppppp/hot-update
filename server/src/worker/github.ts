@@ -93,8 +93,12 @@ export async function githubWebhook(request: Request, db: D1Database, app: App):
        payload_sha256 = CASE WHEN github_deliveries.payload_sha256 = excluded.payload_sha256 THEN excluded.payload_sha256 ELSE NULL END,
        status = 'synced', message = excluded.message, created_at = excluded.created_at`,
     ).bind(app.app_id, config.revision, deliveryId, payloadHash, tag, message, Date.now());
+    const updateVersion = db.prepare(
+      `INSERT INTO channels(app_id, channel, update_version) VALUES(?, ?, 1)
+       ON CONFLICT(app_id, channel) DO UPDATE SET update_version = channels.update_version + 1`,
+    ).bind(app.app_id, channel);
     try {
-      await db.batch([receipt, ...publications.map((item) => insertPublication(db, app.app_id, channel, config.rollout_percent, item))]);
+      await db.batch([receipt, ...publications.map((item) => insertPublication(db, app.app_id, channel, config.rollout_percent, item)), updateVersion]);
     } catch (error) {
       const current = await integration(db, app.app_id);
       if (!current?.enabled || current.revision !== config.revision) fail(409, "同步配置已改变，请重新投递");

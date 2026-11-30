@@ -96,29 +96,25 @@ async function bootstrap(request: Request, env: Env, app: App, channel: string, 
   const deviceId = text(url.searchParams.get("deviceId") ?? "", "deviceId", 256);
   const subject = `device:${deviceId || request.headers.get("CF-Connecting-IP") || "unknown"}`;
   const policy = await env.DB.prepare(
-    "SELECT min_supported_version_code, config_version FROM channels WHERE app_id = ? AND channel = ?",
-  ).bind(app.app_id, channel).first<{ min_supported_version_code: number; config_version: number }>();
+    "SELECT min_supported_version_code, config_version, update_version FROM channels WHERE app_id = ? AND channel = ?",
+  ).bind(app.app_id, channel).first<{ min_supported_version_code: number; config_version: number; update_version: number }>();
   const floor = policy?.min_supported_version_code ?? 0;
   const forced = versionCode < floor;
-  const { results: candidates } = await env.DB.prepare(
-    "SELECT * FROM releases WHERE app_id = ? AND channel = ? AND enabled = 1 AND version_code > ? AND min_sdk <= ? ORDER BY version_code DESC",
-  ).bind(app.app_id, channel, versionCode, sdk).all<Release>();
+  const snapshot = await bootstrapSnapshot(env, app.app_id, channel, policy?.update_version ?? 0);
+  const candidates = snapshot.releases.filter((candidate) => candidate.version_code > versionCode && candidate.min_sdk <= sdk);
   let release: Release | undefined;
   for (const candidate of candidates) {
     if (forced ? candidate.rollout_percent === 100 && candidate.version_code >= floor : await inRollout(candidate, subject)) { release = candidate; break; }
   }
   let patch: Patch | undefined;
   if (!release) {
-    const { results: candidates } = await env.DB.prepare(
-      "SELECT * FROM patches WHERE app_id = ? AND channel = ? AND enabled = 1 AND target_version_code = ? ORDER BY patch_version DESC",
-    ).bind(app.app_id, channel, versionCode).all<Patch>();
-    for (const candidate of candidates) {
+    for (const candidate of snapshot.patches.filter((item) => item.target_version_code === versionCode)) {
       if (await inRollout(candidate, subject)) { patch = candidate; break; }
     }
   }
-  const { results: config } = await env.DB.prepare(
-    "SELECT key, value FROM remote_config WHERE app_id = ? AND channel = ? AND (min_version_code IS NULL OR min_version_code <= ?) AND (max_version_code IS NULL OR max_version_code >= ?)",
-  ).bind(app.app_id, channel, versionCode, versionCode).all<Config>();
+  const config = snapshot.config.filter((entry) =>
+    (entry.min_version_code === null || entry.min_version_code <= versionCode) &&
+    (entry.max_version_code === null || entry.max_version_code >= versionCode));
   const base = downloadBase(request, env, app.app_id, channel);
   const data: BootstrapData = {
     appId: app.app_id,
@@ -138,6 +134,51 @@ async function bootstrap(request: Request, env: Env, app: App, channel: string, 
     configVersion: policy?.config_version ?? 0,
   };
   return json(data);
+}
+
+type BootstrapSnapshot = { releases: Release[]; patches: Patch[]; config: Config[] };
+
+async function bootstrapSnapshot(env: Env, appId: string, channel: string, updateVersion: number): Promise<BootstrapSnapshot> {
+  const key = `bootstrap:v1:${encodeURIComponent(appId)}:${encodeURIComponent(channel)}:${updateVersion}`;
+  if (env.UPDATE_CACHE) {
+    try {
+      const cached = await env.UPDATE_CACHE.get(key);
+      if (cached) {
+        const parsed: unknown = JSON.parse(cached);
+        if (isBootstrapSnapshot(parsed)) return parsed;
+      }
+    } catch {
+      // KV is an optimization; fall back to D1 when it is unavailable or contains invalid data.
+    }
+  }
+
+  const [releases, patches, config] = await Promise.all([
+    env.DB.prepare("SELECT * FROM releases WHERE app_id = ? AND channel = ? AND enabled = 1 ORDER BY version_code DESC")
+      .bind(appId, channel).all<Release>(),
+    env.DB.prepare("SELECT * FROM patches WHERE app_id = ? AND channel = ? AND enabled = 1 ORDER BY target_version_code DESC, patch_version DESC")
+      .bind(appId, channel).all<Patch>(),
+    env.DB.prepare("SELECT key, value, min_version_code, max_version_code FROM remote_config WHERE app_id = ? AND channel = ? ORDER BY key")
+      .bind(appId, channel).all<Config>(),
+  ]);
+  const snapshot: BootstrapSnapshot = {
+    releases: releases.results,
+    patches: patches.results,
+    config: config.results,
+  };
+  if (env.UPDATE_CACHE) {
+    try {
+      await env.UPDATE_CACHE.put(key, JSON.stringify(snapshot), { expirationTtl: 300 });
+    } catch {
+      // D1 remains authoritative; a cache write failure must not fail update checks.
+    }
+  }
+  return snapshot;
+}
+
+function isBootstrapSnapshot(value: unknown): value is BootstrapSnapshot {
+  if (!value || typeof value !== "object") return false;
+  const snapshot = value as Partial<BootstrapSnapshot>;
+  return Array.isArray(snapshot.releases) && Array.isArray(snapshot.patches) && Array.isArray(snapshot.config);
 }
 
 async function inRollout(record: { id: number; rollout_percent: number }, subject: string): Promise<boolean> {

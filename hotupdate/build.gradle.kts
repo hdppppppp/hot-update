@@ -1,5 +1,6 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+import org.gradle.api.tasks.testing.Test
 
 // 热更新独立模块：整包更新 + 远程配置（update 包）+ DEX 热修运行时（hotfix 包）。
 //
@@ -56,6 +57,13 @@ tasks.withType<KotlinCompile>().configureEach {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_21)
     }
+}
+
+// Robolectric fetches the Android framework jar at test time; repo1.maven.org
+// is rate-limited in CI, so use Maven Central's canonical hostname.
+tasks.withType<Test>().configureEach {
+    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    systemProperty("robolectric.dependency.repo.id", "central")
 }
 
 dependencies {

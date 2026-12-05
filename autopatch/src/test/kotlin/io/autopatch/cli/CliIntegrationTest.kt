@@ -109,12 +109,12 @@ class CliIntegrationTest {
         val baseDir = File(root, "base").apply { mkdirs() }
         val headDir = File(root, "head").apply { mkdirs() }
         val outDir = File(root, "out").apply { mkdirs() }
-        val replaced = constClass("io/autopatch/testhost/Foo", "oldApi", 1)
-        val replacement = constClass("io/autopatch/testhost/Foo", "newApi", 2)
-        val helper = constClass("io/autopatch/testhost/NewHelper", "value", 3)
-        writeClass(baseDir, "io/autopatch/testhost/Foo", replaced)
-        writeClass(headDir, "io/autopatch/testhost/Foo", replacement)
-        writeClass(headDir, "io/autopatch/testhost/NewHelper", helper)
+        val replaced = constClass("com/example/testhost/Foo", "oldApi", 1)
+        val replacement = constClass("com/example/testhost/Foo", "newApi", 2)
+        val helper = constClass("com/example/testhost/NewHelper", "value", 3)
+        writeClass(baseDir, "com/example/testhost/Foo", replaced)
+        writeClass(headDir, "com/example/testhost/Foo", replacement)
+        writeClass(headDir, "com/example/testhost/NewHelper", helper)
         writeClass(outDir, "com/taotao/music/hotfix/generated/PatchEntryImpl", byteArrayOf(1, 2, 3))
         writeClass(outDir, "io/autopatch/runtime/Refl", byteArrayOf(4, 5, 6))
 
@@ -123,7 +123,7 @@ class CliIntegrationTest {
                 baseDirs = listOf(baseDir),
                 headDirs = listOf(headDir),
                 outDir = outDir,
-                gateConfig = GateConfig(allowedPackagePrefixes = listOf("io/autopatch/testhost/")),
+                gateConfig = GateConfig(allowedPackagePrefixes = listOf("com/example/testhost/")),
                 emitConfig = EmitConfig(),
                 engine = PatchEngine.RESTART,
             ),
@@ -133,9 +133,9 @@ class CliIntegrationTest {
         result as CliResult.Generated
         assertEquals(PatchEngine.RESTART, result.engine)
         assertTrue(result.patchableKeys.isEmpty())
-        assertEquals(listOf("io/autopatch/testhost/Foo", "io/autopatch/testhost/NewHelper"), result.overlayClasses)
-        assertContentEquals(replacement, File(outDir, "io/autopatch/testhost/Foo.class").readBytes())
-        assertContentEquals(helper, File(outDir, "io/autopatch/testhost/NewHelper.class").readBytes())
+        assertEquals(listOf("com/example/testhost/Foo", "com/example/testhost/NewHelper"), result.overlayClasses)
+        assertContentEquals(replacement, File(outDir, "com/example/testhost/Foo.class").readBytes())
+        assertContentEquals(helper, File(outDir, "com/example/testhost/NewHelper.class").readBytes())
         assertFalse(File(outDir, "com/taotao/music/hotfix/generated/PatchEntryImpl.class").exists())
         assertFalse(File(outDir, "io/autopatch/runtime/Refl.class").exists())
     }

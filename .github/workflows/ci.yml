@@ -125,6 +125,48 @@ jobs:
           :hotupdate:testDebugUnitTest :hotupdate:lintRelease :hotupdate:assembleRelease
           :hotupdate:sourceReleaseJar :hotupdate:generatePomFileForReleasePublication
           :hotupdate:generateMetadataFileForReleasePublication :patch:buildPatch
+      - name: Verify restart patch baseline binding
+        run: |
+          mkdir -p build/ci/restart-src/com/example/hotupdateci build/ci/restart-classes
+          cat > build/ci/restart-src/com/example/hotupdateci/Fixture.java <<'JAVA'
+          package com.example.hotupdateci;
+          public final class Fixture {
+              public int value() { return 2; }
+          }
+          JAVA
+          javac --release 21 -d build/ci/restart-classes \
+            build/ci/restart-src/com/example/hotupdateci/Fixture.java
+          cp patch/build/patch/patch-1.apk build/ci/restart-base.apk
+          bash ./gradlew --no-daemon --stacktrace --console=plain :patch:buildPatch \
+            -PpatchClasses=build/ci/restart-classes -PpatchVersion=2 -PpatchEngine=restart \
+            -PbaseApk=build/ci/restart-base.apk
+          python - <<'PY'
+          import hashlib
+          import re
+          import struct
+          import zipfile
+
+          def apk_dex_digest(path):
+              with zipfile.ZipFile(path) as apk:
+                  names = [name for name in apk.namelist() if re.fullmatch(r"classes(?:([2-9]|[1-9][0-9]+))?\.dex", name)]
+                  names.sort(key=lambda name: 1 if name == "classes.dex" else int(name[7:-4]))
+                  digest = hashlib.sha256()
+                  for name in names:
+                      encoded_name = name.encode("utf-8")
+                      dex = apk.read(name)
+                      digest.update(struct.pack("<I", len(encoded_name)))
+                      digest.update(encoded_name)
+                      digest.update(struct.pack("<I", len(dex)))
+                      digest.update(dex)
+                  return digest.digest() if names else None
+
+          base_digest = apk_dex_digest("build/ci/restart-base.apk")
+          assert base_digest is not None
+          expected = hashlib.sha256(struct.pack("<I", 1) + base_digest.hex().encode("ascii")).hexdigest()
+          with zipfile.ZipFile("patch/build/patch/patch-2.apk") as patch:
+              assert patch.read("META-INF/hotupdate-engine").decode().strip() == "restart"
+              assert patch.read("META-INF/hotupdate-base-dex-sha256").decode().strip() == expected
+          PY
       - name: Upload Android library artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

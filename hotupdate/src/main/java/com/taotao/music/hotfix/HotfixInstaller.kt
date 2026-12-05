@@ -15,6 +15,8 @@ import java.util.zip.Adler32
 import java.util.zip.ZipFile
 import java.util.zip.ZipException
 
+private val PATCH_SHA256_PATTERN = Regex("[a-fA-F0-9]{64}")
+
 /**
  * 下载并应用热修复补丁。
  *
@@ -88,7 +90,7 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
             return PatchInstallResult.SKIPPED
         }
         val expectedSha256 = patch.sha256.trim()
-        if (!SHA256_PATTERN.matches(expectedSha256)) {
+        if (!PATCH_SHA256_PATTERN.matches(expectedSha256)) {
             store.note("补丁 ${patch.patchVersion} 没有有效的 SHA-256 校验值，拒绝安装")
             return PatchInstallResult.SKIPPED
         }
@@ -105,7 +107,7 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
                 store.note(message)
                 return PatchInstallResult.SKIPPED
             }
-            validatePatchEngine(temporary, patch.activationMode)
+            validatePatchEngine(temporary, patch.activationMode) { installedDexFingerprint(appContext) }
             if (target.exists() && !target.delete()) {
                 store.note("补丁 ${patch.patchVersion} 无法替换损坏的旧文件")
                 return PatchInstallResult.SKIPPED
@@ -275,7 +277,6 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
     private companion object {
         const val TAG = "Hotfix"
         const val MAX_PATCH_SIZE = 32L * 1024 * 1024
-        val SHA256_PATTERN = Regex("[a-fA-F0-9]{64}")
         val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         // 多个管理器/Installer 实例也不能并发写同一个 .part 文件或相互覆盖失败恢复。
         val installationLock = Any()
@@ -283,7 +284,11 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
 }
 
 /** The mode marker prevents a method-dispatch DEX from being silently accepted as a class overlay. */
-internal fun validatePatchEngine(file: File, requestedMode: PatchActivationMode) {
+internal fun validatePatchEngine(
+    file: File,
+    requestedMode: PatchActivationMode,
+    installedDexFingerprintProvider: () -> String? = { null },
+) {
     try {
         ZipFile(file).use { zip ->
             val entries = zip.entries().toList()
@@ -295,6 +300,14 @@ internal fun validatePatchEngine(file: File, requestedMode: PatchActivationMode)
                     reader.readLine()?.trim()?.lowercase()
                 }
             }
+            val baselineEntries = entries.filter { it.name == PATCH_BASELINE_MARKER }
+            if (baselineEntries.size > 1) throw IOException("补丁包包含重复的基线指纹")
+            val baselineFingerprint = baselineEntries.firstOrNull()?.let { entry ->
+                zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readLine()?.trim()?.lowercase() }
+            }
+            if (baselineFingerprint != null && !PATCH_SHA256_PATTERN.matches(baselineFingerprint)) {
+                throw IOException("补丁基线 DEX 指纹无效")
+            }
             val actualMode = when (marker) {
                 null, "immediate" -> PatchActivationMode.IMMEDIATE
                 "restart" -> PatchActivationMode.RESTART
@@ -302,6 +315,16 @@ internal fun validatePatchEngine(file: File, requestedMode: PatchActivationMode)
             }
             if (actualMode != requestedMode) {
                 throw IOException("补丁内容是 $actualMode 格式，服务端声明为 $requestedMode，拒绝安装")
+            }
+            if (requestedMode == PatchActivationMode.RESTART && baselineFingerprint == null) {
+                throw IOException("重启补丁缺少基线 DEX 指纹，请重新生成补丁")
+            }
+            if (baselineFingerprint != null) {
+                val installedFingerprint = installedDexFingerprintProvider()
+                    ?: throw IOException("无法读取本机 DEX 基线，拒绝安装带基线约束的补丁")
+                if (!baselineFingerprint.equals(installedFingerprint, ignoreCase = true)) {
+                    throw IOException("补丁基线与本机安装包不匹配，拒绝安装")
+                }
             }
             // Marked packages are produced by :patch:buildPatch. Validate their DEX container now,
             // while the candidate is still inactive, instead of discovering a truncated/corrupt DEX
@@ -319,6 +342,7 @@ internal fun validatePatchEngine(file: File, requestedMode: PatchActivationMode)
 }
 
 private const val PATCH_ENGINE_MARKER = "META-INF/hotupdate-engine"
+private const val PATCH_BASELINE_MARKER = "META-INF/hotupdate-base-dex-sha256"
 private const val DEX_HEADER_SIZE = 0x70
 private const val MAX_PATCH_DEX_SIZE = 32L * 1024 * 1024
 private val DEX_ENTRY_PATTERN = Regex("classes(?:([2-9]|[1-9][0-9]+))?[.]dex")
@@ -407,6 +431,72 @@ private fun readDexUInt(bytes: ByteArray, offset: Int): Long =
         ((bytes[offset + 3].toLong() and 0xff) shl 24)
 
 private const val DEX_ENDIAN_CONSTANT = 0x12345678L
+
+/** Hash code-bearing DEX entries from the installed base and split APKs, independent of paths/order. */
+internal fun installedDexFingerprint(context: Context): String {
+    val applicationInfo = context.applicationInfo
+    val apkFiles = buildList {
+        applicationInfo.sourceDir?.takeIf { it.isNotBlank() }?.let { add(File(it)) }
+        applicationInfo.splitSourceDirs?.forEach { path -> if (path.isNotBlank()) add(File(path)) }
+    }.distinctBy { it.canonicalPath }
+    if (apkFiles.isEmpty() || apkFiles.any { !it.isFile }) throw IOException("无法定位完整的本机 APK 基线")
+    return dexFingerprintOfApks(apkFiles)
+}
+
+/** Stable SHA-256 over every DEX in one or more APKs; split APK order and filesystem paths are ignored. */
+internal fun dexFingerprintOfApks(apkFiles: List<File>): String {
+    if (apkFiles.isEmpty()) throw IOException("没有可用于计算基线指纹的 APK")
+    val perApkFingerprints = apkFiles.distinctBy { it.canonicalPath }.map { apk ->
+        if (!apk.isFile) throw IOException("本机 APK 不存在：${apk.name}")
+        ZipFile(apk).use { zip ->
+            val entries = zip.entries().toList()
+            val dexLikeEntries = entries.filter { it.name.startsWith("classes") && it.name.endsWith(".dex") }
+            if (dexLikeEntries.any { !DEX_ENTRY_PATTERN.matches(it.name) }) {
+                throw IOException("APK 中 DEX 条目命名无效：${apk.name}")
+            }
+            val dexEntries = dexLikeEntries.map { entry ->
+                val match = DEX_ENTRY_PATTERN.matchEntire(entry.name)!!
+                val suffix = match.groupValues[1]
+                val index = when {
+                    suffix.isEmpty() -> 1
+                    else -> suffix.toIntOrNull() ?: throw IOException("APK 中 DEX 编号无效：${entry.name}")
+                }
+                index to entry
+            }.sortedBy { it.first }
+            if (dexEntries.isEmpty()) return@use null
+            if (dexEntries.map { it.first } != (1..dexEntries.size).toList()) {
+                throw IOException("APK 中 DEX 编号不连续：${apk.name}")
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            for ((_, entry) in dexEntries) {
+                val name = entry.name.toByteArray(Charsets.UTF_8)
+                updateUInt(digest, name.size.toLong())
+                digest.update(name)
+                updateUInt(digest, entry.size)
+                zip.getInputStream(entry).use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read > 0) digest.update(buffer, 0, read)
+                    }
+                }
+            }
+            digest.digest()
+        }
+    }.filterNotNull()
+    if (perApkFingerprints.isEmpty()) throw IOException("本机 APK 中没有 DEX")
+    val combined = MessageDigest.getInstance("SHA-256")
+    updateUInt(combined, perApkFingerprints.size.toLong())
+    perApkFingerprints.map { digest -> digest.joinToString("") { "%02x".format(it) } }.sorted().forEach { fingerprint ->
+        combined.update(fingerprint.toByteArray(Charsets.US_ASCII))
+    }
+    return combined.digest().joinToString("") { "%02x".format(it) }
+}
+
+private fun updateUInt(digest: MessageDigest, value: Long) {
+    repeat(4) { index -> digest.update((value ushr (index * 8)).toByte()) }
+}
 
 enum class PatchInstallResult { SKIPPED, ACTIVATED, PENDING_RESTART }
 

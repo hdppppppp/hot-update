@@ -88,15 +88,19 @@ object HotfixLoader {
             return rollbackAndLoadPrevious(context, store, version, targetVersionCode, installedVersionCode, "补丁文件缺失")
         }
         return try {
+            val activationMode = store.activationMode()
+            // A restart candidate may sit on disk while the host APK changes. Validate its
+            // container and exact installed DEX baseline again immediately before injection.
+            validatePatchEngine(file, activationMode) { installedDexFingerprint(context) }
             store.beginAttempt()
-            if (store.activationMode() == PatchActivationMode.RESTART) {
+            if (activationMode == PatchActivationMode.RESTART) {
                 prependPatchDex(context, file)
             } else {
                 load(context, file)
             }
             Log.i(TAG, "补丁 $version 已生效")
             store.note(
-                if (store.activationMode() == PatchActivationMode.RESTART) {
+                if (activationMode == PatchActivationMode.RESTART) {
                     "补丁 $version 的整类 DEX 已在进程启动时生效"
                 } else {
                     "补丁 $version 启动时加载成功"

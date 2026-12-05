@@ -3,7 +3,8 @@
 > Android 热修复的**补丁自动生成器**。诊断 base→head 两次构建的差异，判定能否热修，并生成两类可下发 DEX。
 
 这是一个独立的 JVM 工具项目（自带 `settings.gradle.kts`，可整目录拎出去开源），
-即时引擎面向「编译期插桩 + 运行时方法分发」（Robust 同类模型）；重启引擎输出整类 DEX 覆盖，采用 Tinker/QZone 一类的启动期类路径替换思路。
+即时引擎面向「编译期插桩 + 运行时方法分发」（Robust 同类模型）；重启引擎输出整类 DEX 覆盖，采用 QZone 类启动期类路径替换思路。
+它不是 Tencent Tinker：当前没有 Tinker 的 DEX 差分重构、资源补丁或 native library 补丁。
 插桩与运行时由接入方提供（桃桃音乐侧：`build-logic` 的 `com.taotao.hotfix` 插件 +
 `androidApp` 的 `com.taotao.music.hotfix` 运行时）。
 
@@ -41,6 +42,9 @@
 
 整类替换只能在目标类第一次加载前完成，宿主必须在 `Application.attachBaseContext` 的早期调用 `HotUpdate.installPatches`。已加载类（包括 Application 子类自身）无法替换；这也意味着不可用于修复启动期已经执行的类初始化。重启模式当前只处理 DEX 类，不包含 Android resources/resource ID 或 `.so` 更新。运行时通过 Android `DexPathList` 私有实现前置元素，需在目标 Android API/ROM 矩阵和真机上做启动、构造器、资源及回滚验证后再扩大放量。
 
+重启补丁必须绑定生成时的基线 APK DEX 集合。`buildPatch` 会把一个或多个基线 APK 中按 DEX 条目计算的 SHA-256 指纹写入包；客户端在暂存前计算已安装 base/split APK 指纹并做精确比对。基线不匹配或缺少指纹时会拒绝补丁，不能只靠相同的 `versionCode` 判断兼容。
+这项约束只比较代码 DEX，不比较资源、签名证书或 APK 外层打包；已发布的旧格式重启补丁不含指纹，新运行时会拒绝加载，须基于原始基线重新生成并递增 `patchVersion` 发布。
+
 两种引擎的补丁产物格式不同，同一宿主版本下每个 `patchVersion` 的**文件内容与生效模式都不可变**；更改文件或切换引擎必须递增补丁版本。
 
 ## 管线
@@ -55,7 +59,7 @@
 ⑤ 打包    （交给宿主的 :patch:buildPatch）               → d8 打成补丁 DEX
 ```
 
-本仓库打包生成器产物时，显式传入第 ④ 步的输出目录，入口类和 `Refl.class` 会一起进入 DEX：
+本仓库打包生成器产物时，显式传入第 ④ 步的输出目录。即时模式的入口类和 `Refl.class` 会一起进入 DEX：
 
 ```powershell
 .\gradlew.bat :patch:buildPatch -PpatchClasses="生成器的out目录" -PpatchVersion=1
@@ -114,8 +118,16 @@ autopatch --base <androidApp的kotlin-classes>,<shared的kotlin-classes> \
 autopatch --base "base-app;shared-base" --head "fixed-app;shared-fixed" `
   --out build/restart-patch-classes --engine restart `
   --allow com/taotao/music/data/,com/taotao/music/player/,com/taotao/music/update/
-.\gradlew.bat :patch:buildPatch -PpatchClasses="build/restart-patch-classes" -PpatchVersion=12 -PpatchEngine=restart
+.\gradlew.bat :patch:buildPatch -PpatchClasses="build/restart-patch-classes" -PpatchVersion=12 -PpatchEngine=restart -PbaseApk="releases/base.apk"
 ```
+
+如果安装包使用多个 split APK，须将生成补丁时的完整基线集合传给 `-PbaseApks`，以分号分隔：
+
+```powershell
+.\gradlew.bat :patch:buildPatch -PpatchClasses="build/restart-patch-classes" -PpatchVersion=12 -PpatchEngine=restart -PbaseApks="releases/base.apk;releases/feature.apk"
+```
+
+只能使用与用户设备上实际安装代码完全对应的 APK 集合；重新签名或重打包但 DEX 未变不影响此指纹，任何 DEX 变化都会要求重新生成补丁。
 
 上传生成的 `patch-12.apk` 后，在后台发布时选择 **重启后生效**；即时补丁使用默认引擎并选择 **即时生效**。两边模式必须匹配。
 

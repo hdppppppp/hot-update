@@ -12,10 +12,13 @@ import java.util.zip.Adler32
 import com.taotao.music.update.PatchActivationMode
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class HotfixDownloadValidationTest {
+    private val baselineFingerprint = "a".repeat(64)
+
     @Test
     fun boundedCopyAcceptsExactDeclaredSize() {
         val payload = byteArrayOf(1, 2, 3, 4)
@@ -72,11 +75,13 @@ class HotfixDownloadValidationTest {
         try {
             writePatch(file, "restart", "classes.dex" to validDex())
 
-            validatePatchEngine(file, PatchActivationMode.RESTART)
+            validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
             assertThrows(IOException::class.java) { validatePatchEngine(file, PatchActivationMode.IMMEDIATE) }
 
             writePatch(file, null, "classes.dex" to byteArrayOf(1))
-            assertThrows(IOException::class.java) { validatePatchEngine(file, PatchActivationMode.RESTART) }
+            assertThrows(IOException::class.java) {
+                validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
+            }
             validatePatchEngine(file, PatchActivationMode.IMMEDIATE)
         } finally {
             file.delete()
@@ -88,14 +93,20 @@ class HotfixDownloadValidationTest {
         val file = File.createTempFile("restart-patch", ".apk")
         try {
             writePatch(file, "restart")
-            assertThrows(IOException::class.java) { validatePatchEngine(file, PatchActivationMode.RESTART) }
+            assertThrows(IOException::class.java) {
+                validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
+            }
 
             writePatch(file, "restart", "classes.dex" to byteArrayOf())
-            assertThrows(IOException::class.java) { validatePatchEngine(file, PatchActivationMode.RESTART) }
+            assertThrows(IOException::class.java) {
+                validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
+            }
 
             val malformed = validDex().also { it[0] = 'x'.code.toByte() }
             writePatch(file, "restart", "classes.dex" to malformed)
-            assertThrows(IOException::class.java) { validatePatchEngine(file, PatchActivationMode.RESTART) }
+            assertThrows(IOException::class.java) {
+                validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
+            }
         } finally {
             file.delete()
         }
@@ -106,7 +117,7 @@ class HotfixDownloadValidationTest {
         val file = File.createTempFile("restart-patch", ".apk")
         try {
             writePatch(file, "restart", "classes.dex" to validDex(), "classes2.dex" to validDex())
-            validatePatchEngine(file, PatchActivationMode.RESTART)
+            validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
 
             val corruptSignature = validDex().also { dex ->
                 dex[12] = (dex[12].toInt() xor 0x1).toByte()
@@ -114,24 +125,78 @@ class HotfixDownloadValidationTest {
                 putDexUInt(dex, 8, checksum)
             }
             writePatch(file, "restart", "classes.dex" to corruptSignature)
-            assertThrows(IOException::class.java) { validatePatchEngine(file, PatchActivationMode.RESTART) }
+            assertThrows(IOException::class.java) {
+                validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
+            }
 
             val corruptChecksum = validDex().also { it[8] = (it[8].toInt() xor 0x1).toByte() }
             writePatch(file, "restart", "classes.dex" to corruptChecksum)
-            assertThrows(IOException::class.java) { validatePatchEngine(file, PatchActivationMode.RESTART) }
+            assertThrows(IOException::class.java) {
+                validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
+            }
 
             writePatch(file, "restart", "classes.dex" to validDex(), "classes3.dex" to validDex())
-            assertThrows(IOException::class.java) { validatePatchEngine(file, PatchActivationMode.RESTART) }
+            assertThrows(IOException::class.java) {
+                validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
+            }
 
             writePatch(file, "restart", "classes.dex" to validDex(),
                 "classes999999999999999999.dex" to validDex())
-            assertThrows(IOException::class.java) { validatePatchEngine(file, PatchActivationMode.RESTART) }
+            assertThrows(IOException::class.java) {
+                validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
+            }
         } finally {
             file.delete()
         }
     }
 
-    private fun writePatch(file: File, engine: String?, vararg dexFiles: Pair<String, ByteArray>) {
+    @Test
+    fun restartPatchRequiresAndMatchesExactBaseDexFingerprint() {
+        val file = File.createTempFile("restart-patch", ".apk")
+        try {
+            writePatch(file, "restart", "classes.dex" to validDex())
+            validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
+            assertThrows(IOException::class.java) {
+                validatePatchEngine(file, PatchActivationMode.RESTART)
+            }
+            assertThrows(IOException::class.java) {
+                validatePatchEngine(file, PatchActivationMode.RESTART) { "b".repeat(64) }
+            }
+
+            writePatch(file, "restart", "classes.dex" to validDex(), baselineFingerprint = null)
+            assertThrows(IOException::class.java) {
+                validatePatchEngine(file, PatchActivationMode.RESTART) { baselineFingerprint }
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun dexFingerprintIsSplitOrderIndependentAndDetectsDifferentBaseCode() {
+        val root = kotlin.io.path.createTempDirectory("dex-fingerprint").toFile()
+        val base = File(root, "base.apk")
+        val split = File(root, "split.apk")
+        try {
+            writeApk(base, "classes.dex" to validDex())
+            writeApk(split, "classes.dex" to validDex("Lcom/example/Helper;"))
+            val original = dexFingerprintOfApks(listOf(base, split))
+            assertEquals(original, dexFingerprintOfApks(listOf(split, base)))
+            assertEquals(original, dexFingerprintOfApks(listOf(base, split, base)))
+
+            writeApk(split, "classes.dex" to validDex("Lcom/example/ChangedHelper;"))
+            assertNotEquals(original, dexFingerprintOfApks(listOf(base, split)))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    private fun writePatch(
+        file: File,
+        engine: String?,
+        vararg dexFiles: Pair<String, ByteArray>,
+        baselineFingerprint: String? = if (engine == "restart") "a".repeat(64) else null,
+    ) {
         ZipOutputStream(file.outputStream()).use { zip ->
             dexFiles.forEach { (name, content) ->
                 zip.putNextEntry(ZipEntry(name))
@@ -143,17 +208,32 @@ class HotfixDownloadValidationTest {
                 zip.write("$engine\n".toByteArray())
                 zip.closeEntry()
             }
+            if (baselineFingerprint != null) {
+                zip.putNextEntry(ZipEntry("META-INF/hotupdate-base-dex-sha256"))
+                zip.write("$baselineFingerprint\n".toByteArray())
+                zip.closeEntry()
+            }
         }
     }
 
     /** Minimal one-class DEX fixture with internally consistent sections, signature and checksum. */
-    private fun validDex(): ByteArray {
+    private fun writeApk(file: File, vararg dexFiles: Pair<String, ByteArray>) {
+        ZipOutputStream(file.outputStream()).use { zip ->
+            dexFiles.forEach { (name, bytes) ->
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(bytes)
+                zip.closeEntry()
+            }
+        }
+    }
+
+    private fun validDex(classDescriptor: String = "Lcom/example/Foo;"): ByteArray {
         val headerSize = 0x70
         val stringIdsOffset = headerSize
         val typeIdsOffset = stringIdsOffset + 2 * 4
         val classDefsOffset = typeIdsOffset + 2 * 4
         val dataOffset = classDefsOffset + 32
-        val strings = listOf("Lcom/example/Foo;", "Ljava/lang/Object;")
+        val strings = listOf(classDescriptor, "Ljava/lang/Object;")
         val encodedStrings = strings.map { value ->
             byteArrayOf(value.length.toByte()) + value.toByteArray(Charsets.UTF_8) + byteArrayOf(0)
         }
@@ -169,11 +249,12 @@ class HotfixDownloadValidationTest {
             Triple(0x0001, strings.size, stringIdsOffset),
             Triple(0x0002, strings.size, typeIdsOffset),
             Triple(0x0006, 1, classDefsOffset),
-            Triple(0x2002, strings.size, dataOffset), // string_data_item
             Triple(0x1000, 1, mapOffset), // map_list
+            Triple(0x2002, strings.size, dataOffset), // string_data_item
         )
         val dex = ByteArray(mapOffset + 4 + mapItems.size * 12)
-        byteArrayOf('d'.code.toByte(), 'e'.code.toByte(), 'x'.code.toByte(), '\n'.code.toByte(),
+        byteArrayOf(
+            'd'.code.toByte(), 'e'.code.toByte(), 'x'.code.toByte(), '\n'.code.toByte(),
             '0'.code.toByte(), '3'.code.toByte(), '5'.code.toByte(), 0,
         ).copyInto(dex)
         putDexUInt(dex, 32, dex.size.toLong())

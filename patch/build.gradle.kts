@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 // 热修复补丁模块。
@@ -56,6 +57,67 @@ val androidJar: File by lazy {
 
 // 自动生成器输出的是 class 目录，必须直接交给 d8，不能再编译仓库里的示例入口。
 val generatedPatchClasses = providers.gradleProperty("patchClasses")
+
+/** One installed base APK plus any feature/configuration split APKs, separated by semicolons. */
+val baselineApks = ((project.findProperty("baseApks") as String?)
+    ?: (project.findProperty("baseApk") as String?))
+    ?.split(';')
+    ?.map { it.trim() }
+    ?.filter { it.isNotEmpty() }
+    ?.map { rootProject.file(it) }
+    .orEmpty()
+
+private val patchDexPattern = Regex("classes(?:([2-9]|[1-9][0-9]+))?[.]dex")
+
+private fun updateUInt(digest: MessageDigest, value: Long) {
+    repeat(4) { index -> digest.update((value ushr (index * 8)).toByte()) }
+}
+
+private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+/** Keep this byte-for-byte compatible with hotupdate.dexFingerprintOfApks. */
+private fun dexFingerprintOfApks(apks: List<File>): String {
+    require(apks.isNotEmpty()) { "缺少基线 APK：请传入 -PbaseApk=<线上基线 APK>，split APK 用 -PbaseApks=apk1;apk2" }
+    val apkFingerprints = apks.distinctBy { it.canonicalPath }.map { apk ->
+        require(apk.isFile) { "找不到基线 APK：${apk.absolutePath}" }
+        ZipFile(apk).use { zip ->
+            val entries = zip.entries().toList()
+            val dexLike = entries.filter { it.name.startsWith("classes") && it.name.endsWith(".dex") }
+            require(dexLike.all { patchDexPattern.matches(it.name) }) { "基线 APK 包含无效 DEX 条目：${apk.name}" }
+            val dexEntries = dexLike.map { entry ->
+                val suffix = patchDexPattern.matchEntire(entry.name)!!.groupValues[1]
+                val index = if (suffix.isEmpty()) 1 else suffix.toIntOrNull()
+                    ?: error("基线 APK DEX 编号无效：${entry.name}")
+                index to entry
+            }.sortedBy { it.first }
+            if (dexEntries.isEmpty()) return@use null // Resource-only split APKs have no DEX.
+            require(dexEntries.map { it.first } == (1..dexEntries.size).toList()) {
+                "基线 APK DEX 编号不连续：${apk.name}"
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            for ((_, entry) in dexEntries) {
+                val name = entry.name.toByteArray(Charsets.UTF_8)
+                updateUInt(digest, name.size.toLong())
+                digest.update(name)
+                updateUInt(digest, entry.size)
+                zip.getInputStream(entry).use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read > 0) digest.update(buffer, 0, read)
+                    }
+                }
+            }
+            digest.digest()
+        }
+    }.filterNotNull()
+    require(apkFingerprints.isNotEmpty()) { "基线 APK 集合中没有任何 DEX" }
+    val combined = MessageDigest.getInstance("SHA-256")
+    updateUInt(combined, apkFingerprints.size.toLong())
+    apkFingerprints.map(::hex).sorted().forEach { combined.update(it.toByteArray(Charsets.US_ASCII)) }
+    return hex(combined.digest())
+}
 
 // 补丁编译依赖 hotupdate 的 release 编译产物（PatchEntry / PatchDispatcher 等接口）。
 tasks.named("compileKotlin") { dependsOn(":hotupdate:compileReleaseKotlin") }
@@ -117,6 +179,7 @@ val buildPatch by tasks.registering {
         }
         outputDir.listFiles()?.filter { it.name.matches(Regex("classes[0-9]*[.]dex|patch-[0-9]+[.]apk")) }
             ?.forEach { check(it.delete()) { "无法清理旧补丁产物：$it" } }
+        file("$outputDir/META-INF/hotupdate-base-dex-sha256").delete()
 
         // d8 需要 android.jar 做 library，否则引用 android.* 的类会报缺符号。
         // 宿主类作为 classpath 而不是输入：只是给 d8 解析引用用，不会进 dex。
@@ -147,19 +210,29 @@ val buildPatch by tasks.registering {
             check(classFiles.none { it.path.replace('\\', '/').contains("/PatchEntryImpl.class") ||
                 it.path.replace('\\', '/').endsWith("/io/autopatch/runtime/Refl.class")
             }) { "restart 模式输入仍含即时分发器类，请重新生成整类覆盖产物" }
+            check(baselineApks.isNotEmpty()) {
+                "restart 模式必须绑定线上基线 APK：请传入 -PbaseApk=<线上基线 APK>，split APK 用 -PbaseApks=apk1;apk2"
+            }
         }
+        val baseDexFingerprint = baselineApks.takeIf { it.isNotEmpty() }?.let(::dexFingerprintOfApks)
         file("$outputDir/META-INF/hotupdate-engine").apply {
             parentFile.mkdirs()
             writeText(patchEngine + "\n", Charsets.UTF_8)
+        }
+        baseDexFingerprint?.let { fingerprint ->
+            file("$outputDir/META-INF/hotupdate-base-dex-sha256").apply {
+                parentFile.mkdirs()
+                writeText(fingerprint + "\n", Charsets.UTF_8)
+            }
         }
         val zip = file("$outputDir/patch-$patchVersion.apk")
         ant.withGroovyBuilder {
             "zip"("destfile" to zip.absolutePath, "compress" to true) {
                 "fileset"("dir" to outputDir.absolutePath, "includes" to "classes*.dex")
-                "zipfileset"("dir" to outputDir.absolutePath, "includes" to "META-INF/hotupdate-engine")
+                "zipfileset"("dir" to outputDir.absolutePath, "includes" to "META-INF/hotupdate-engine,META-INF/hotupdate-base-dex-sha256")
             }
         }
-        logger.lifecycle("补丁已生成：${zip.absolutePath}（engine=$patchEngine，${zip.length()} 字节，${classFiles.size} 个 class）")
+        logger.lifecycle("补丁已生成：${zip.absolutePath}（engine=$patchEngine，baseDex=${baseDexFingerprint ?: "未绑定"}，${zip.length()} 字节，${classFiles.size} 个 class）")
     }
 }
 

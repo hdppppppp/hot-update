@@ -172,7 +172,7 @@ class HotfixStore internal constructor(private val preferences: SharedPreference
      * 而用户看不到原因也没有重试手段 —— 这是个死锁。所以设置页要有一个显式出口。
      * 不清 [KEY_VERSION]：正在生效的补丁不该被这个动作弄掉。
      */
-    fun forgetFailure() {
+    fun forgetFailure() = synchronized(stateLock) {
         preferences.edit()
             .remove(KEY_FAILED)
             .remove(KEY_FAILED_TARGET)

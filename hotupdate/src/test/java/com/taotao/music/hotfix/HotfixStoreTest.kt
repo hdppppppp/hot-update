@@ -111,6 +111,25 @@ class HotfixStoreTest {
         assertEquals(1, store.attempts())
     }
 
+    @Test
+    fun forgettingFailurePreservesInstalledPatchState() {
+        val preferences = MemoryPreferences()
+        val store = HotfixStore(preferences)
+        store.install(3, 71L, pendingAttempt = false)
+        preferences.edit()
+            .putInt("failed_version", 2)
+            .putLong("failed_target_version_code", 71L)
+            .putString("failure_reason", "bad patch")
+            .apply()
+
+        store.forgetFailure()
+
+        assertEquals(3, store.patchVersion())
+        assertEquals(71L, store.targetVersionCode())
+        assertEquals(0, store.failedPatchVersion(71L))
+        assertEquals(null, store.failureReason())
+    }
+
     private fun assertWriteRejected(block: () -> Unit) {
         try {
             block()

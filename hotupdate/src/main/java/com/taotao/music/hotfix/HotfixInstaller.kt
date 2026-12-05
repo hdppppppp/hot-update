@@ -4,6 +4,9 @@ import android.content.Context
 import android.util.Log
 import com.taotao.music.update.AvailablePatch
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -41,6 +44,10 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
             store.note(message)
             return false
         }
+        if (patch.patchVersion <= 0 || patch.size < 0L || patch.size > MAX_PATCH_SIZE) {
+            store.note("补丁元数据无效或超过 ${MAX_PATCH_SIZE / (1024 * 1024)} MiB 上限，拒绝安装")
+            return false
+        }
         val storedVersion = if (store.targetVersionCode() == installedVersionCode) store.patchVersion() else 0
         if (patch.patchVersion <= maxOf(activePatchVersion, storedVersion)) {
             store.note("补丁 ${patch.patchVersion} 已经在生效中，无需重复安装")
@@ -64,7 +71,7 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
         target.parentFile?.mkdirs()
         val temporary = File(target.parentFile, "${target.name}.part")
         try {
-            download(patch.url, temporary)
+            download(patch.url, temporary, patch.size)
             val actual = sha256Of(temporary)
             if (!actual.equals(patch.sha256.trim(), ignoreCase = true)) {
                 val message = "补丁 ${patch.patchVersion} 校验不一致，期望 ${patch.sha256.take(12)}… 实际 ${actual.take(12)}…"
@@ -148,27 +155,58 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
     /** 清除"失败过"的记忆，让下次检查更新重新尝试同一个补丁。 */
     fun forgetFailure() = store.forgetFailure()
 
-    private fun download(url: String, target: File) {
+    private fun download(url: String, target: File, expectedSize: Long) {
         // 补丁是动态加载执行的代码，传输通道必须加密。sha256 只保证「下载内容与清单一致」，
         // 清单与文件同源时防不了篡改清单的中间人 —— 唯一的门槛就是通道本身，所以协议
         // 不是 https 一律拒绝（防 bootstrap 响应被改成 http:// 后补丁明文落地）。
-        val parsed = URL(url)
-        check(parsed.protocol == "https") { "补丁下载地址必须是 https，实际是 ${parsed.protocol}，已拒绝明文下载" }
-        val connection = (parsed.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            setRequestProperty("User-Agent", userAgent)
+        var current = URL(url)
+        check(current.protocol.equals("https", ignoreCase = true)) {
+            "补丁下载地址必须是 https，实际是 ${current.protocol}，已拒绝明文下载"
         }
+        check(!current.host.isNullOrBlank() && current.userInfo == null) { "补丁下载地址无效" }
+        var redirects = 0
+        var connection: HttpURLConnection? = null
         try {
-            val code = connection.responseCode
-            check(code in 200..299) { "下载补丁失败：HTTP $code" }
-            // 补丁只有几 KB，不做断点续传，失败直接重下更简单也更不容易出错。
-            connection.inputStream.use { input -> target.outputStream().use { input.copyTo(it) } }
-            check(target.length() > 0L) { "补丁内容为空" }
+            while (true) {
+                val activeConnection = (current.openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
+                connection = activeConnection
+                val code = activeConnection.responseCode
+                if (code in REDIRECT_CODES) {
+                    val next = resolvePatchRedirect(current, activeConnection.getHeaderField("Location"), redirects)
+                    redirects++
+                    activeConnection.disconnect()
+                    connection = null
+                    current = next
+                    continue
+                }
+                check(code in 200..299) { "下载补丁失败：HTTP $code" }
+                val declaredLength = activeConnection.contentLengthLong
+                check(declaredLength <= MAX_PATCH_SIZE) { "补丁超过 ${MAX_PATCH_SIZE / (1024 * 1024)} MiB 上限" }
+                check(declaredLength <= 0L || expectedSize <= 0L || declaredLength == expectedSize) {
+                    "补丁响应大小与服务端清单不符"
+                }
+                // 补丁只有几 KB，不做断点续传；按实际读取量限制，不能只信 Content-Length。
+                activeConnection.inputStream.use { input ->
+                    target.outputStream().use { output ->
+                        val enforcedSize = expectedSize.takeIf { it > 0L } ?: declaredLength.coerceAtLeast(0L)
+                        copyPatchPayload(input, output, enforcedSize, MAX_PATCH_SIZE)
+                    }
+                }
+                check(target.length() > 0L) { "补丁内容为空" }
+                break
+            }
         } finally {
-            runCatching { connection.errorStream?.close() }
-            connection.disconnect()
+            connection?.let {
+                runCatching { it.errorStream?.close() }
+                it.disconnect()
+            }
         }
     }
 
@@ -187,7 +225,45 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
 
     private companion object {
         const val TAG = "Hotfix"
+        const val MAX_PATCH_SIZE = 32L * 1024 * 1024
+        val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         // 多个管理器/Installer 实例也不能并发写同一个 .part 文件或相互覆盖失败恢复。
         val installationLock = Any()
     }
 }
+
+/** Read a patch response with hard byte and optional server-declared length limits. */
+internal fun copyPatchPayload(input: InputStream, output: OutputStream, expectedSize: Long, maxSize: Long): Long {
+    if (expectedSize < 0L || maxSize <= 0L || expectedSize > maxSize) {
+        throw IOException("补丁大小无效或超过允许上限")
+    }
+    var copied = 0L
+    val buffer = ByteArray(16 * 1024)
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        if (read == 0) continue
+        if (read.toLong() > maxSize - copied) throw IOException("补丁超过允许大小")
+        output.write(buffer, 0, read)
+        copied += read
+    }
+    if (expectedSize > 0L && copied != expectedSize) throw IOException("补丁实际大小与声明不符")
+    return copied
+}
+
+/** Resolve a redirect without permitting protocol downgrade or unbounded redirect chains. */
+internal fun resolvePatchRedirect(current: URL, location: String?, redirectsFollowed: Int): URL {
+    if (redirectsFollowed >= MAX_PATCH_REDIRECTS) throw IOException("补丁下载重定向次数过多")
+    if (location.isNullOrBlank()) throw IOException("补丁下载重定向缺少目标地址")
+    val next = try {
+        URL(current, location)
+    } catch (error: Exception) {
+        throw IOException("补丁下载重定向地址无效", error)
+    }
+    if (!next.protocol.equals("https", ignoreCase = true) || next.host.isNullOrBlank() || next.userInfo != null) {
+        throw IOException("补丁下载重定向必须保持 HTTPS")
+    }
+    return next
+}
+
+private const val MAX_PATCH_REDIRECTS = 5

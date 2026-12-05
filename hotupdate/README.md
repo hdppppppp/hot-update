@@ -99,7 +99,7 @@ class MemoryConfigStore : UpdateConfigStore {
 }
 ```
 
-### 4. Application.onCreate 里启用
+### 4. Application.attachBaseContext 里启用
 
 ```kotlin
 class MyApp : Application() {
@@ -108,13 +108,17 @@ class MyApp : Application() {
     var activePatchVersion: Int = 0
         private set
 
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        // 必须尽早修改宿主 ClassLoader；已加载的类无法被替换。
+        activePatchVersion = HotUpdate.installPatches(this)
+    }
+
     override fun onCreate() {
         super.onCreate()
-        // ① 尽早加载已安装的补丁（晚于第一次业务调用就白打了）
-        activePatchVersion = HotUpdate.installPatches(this)
-        // ② 创建更新管理器；initialPatchVersion 必须传 ① 的返回值
+        // 创建更新管理器；initialPatchVersion 必须传启动加载的返回值
         hotUpdate = HotUpdate.create(this, MyUpdateHost(this), initialPatchVersion = activePatchVersion)
-        // ③ 启动后检查一次（静默失败不打扰用户）
+        // 启动后检查一次（静默失败不打扰用户）
         hotUpdate.launchCheck()
     }
 }
@@ -155,6 +159,7 @@ Compose 客户端直接观察即可；强制更新门禁 UI 参考桃桃主 App 
 | 读远程配置 | `updateManager.remoteConfig.text/boolean/int(key, default)` |
 | 非 Compose 订阅状态 | `updateManager.statusFlow`（StateFlow）与 `updateManager.events`（SharedFlow） |
 | 订阅补丁版本 | `updateManager.activePatchVersionFlow`（StateFlow） |
+| 订阅待重启补丁 | `updateManager.pendingPatchVersionFlow`（StateFlow，0 表示没有） |
 
 ## 非 Compose 客户端接入（StateFlow）
 

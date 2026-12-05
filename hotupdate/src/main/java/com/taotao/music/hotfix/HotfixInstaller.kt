@@ -3,6 +3,7 @@ package com.taotao.music.hotfix
 import android.content.Context
 import android.util.Log
 import com.taotao.music.update.AvailablePatch
+import com.taotao.music.update.PatchActivationMode
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -10,6 +11,7 @@ import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.zip.ZipFile
 
 /**
  * 下载并应用热修复补丁。
@@ -35,23 +37,44 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
      * @param activePatchVersion 本次启动已生效的补丁版本，用于跳过重复下载。
      */
     fun install(patch: AvailablePatch, installedVersionCode: Long, activePatchVersion: Int): Boolean =
-        synchronized(installationLock) { installLocked(patch, installedVersionCode, activePatchVersion) }
+        installWithResult(patch, installedVersionCode, activePatchVersion) == PatchInstallResult.ACTIVATED
 
-    private fun installLocked(patch: AvailablePatch, installedVersionCode: Long, activePatchVersion: Int): Boolean {
+    fun installWithResult(
+        patch: AvailablePatch,
+        installedVersionCode: Long,
+        activePatchVersion: Int,
+    ): PatchInstallResult = synchronized(installationLock) {
+        installLocked(patch, installedVersionCode, activePatchVersion)
+    }
+
+    private fun installLocked(patch: AvailablePatch, installedVersionCode: Long, activePatchVersion: Int): PatchInstallResult {
         if (patch.targetVersionCode != installedVersionCode) {
             val message = "补丁 ${patch.patchVersion} 是给版本 ${patch.targetVersionCode} 的，本机是 $installedVersionCode，不适用"
             Log.i(TAG, message)
             store.note(message)
-            return false
+            return PatchInstallResult.SKIPPED
         }
         if (patch.patchVersion <= 0 || patch.size < 0L || patch.size > MAX_PATCH_SIZE) {
             store.note("补丁元数据无效或超过 ${MAX_PATCH_SIZE / (1024 * 1024)} MiB 上限，拒绝安装")
-            return false
+            return PatchInstallResult.SKIPPED
         }
         val storedVersion = if (store.targetVersionCode() == installedVersionCode) store.patchVersion() else 0
-        if (patch.patchVersion <= maxOf(activePatchVersion, storedVersion)) {
+        val pendingVersion = if (store.pendingTargetVersionCode() == installedVersionCode) store.pendingPatchVersion() else 0
+        if (patch.patchVersion == pendingVersion && patch.activationMode != store.pendingActivationMode()) {
+            store.note("补丁 ${patch.patchVersion} 已按另一种生效方式暂存；请递增补丁版本号后重新发布")
+            return PatchInstallResult.SKIPPED
+        }
+        if (patch.patchVersion == pendingVersion && patch.activationMode == PatchActivationMode.RESTART) {
+            val staged = HotfixLoader.patchFile(appContext, patch.patchVersion, patch.targetVersionCode)
+            if (staged.isFile && staged.length() > 0L && runCatching { sha256Of(staged) }.getOrNull()
+                    ?.equals(patch.sha256.trim(), ignoreCase = true) == true) {
+                store.note("补丁 ${patch.patchVersion} 已暂存，将在下次启动时生效")
+                return PatchInstallResult.PENDING_RESTART
+            }
+        }
+        if (patch.patchVersion <= maxOf(activePatchVersion, storedVersion) || patch.patchVersion < pendingVersion) {
             store.note("补丁 ${patch.patchVersion} 已经在生效中，无需重复安装")
-            return false
+            return PatchInstallResult.SKIPPED
         }
         // 加载失败过的补丁不再重试，否则会陷入「下载 → 崩 → 回滚 → 再下载」的循环。
         // 判断带上宿主版本：补丁号按宿主版本各自从 1 开始，旧宿主上失败的 v1
@@ -60,28 +83,34 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
             val message = "补丁 ${patch.patchVersion} 之前加载失败过（${store.failureReason() ?: "原因未记录"}），已停止重试。可在设置里清除失败记录"
             Log.w(TAG, message)
             store.note(message)
-            return false
+            return PatchInstallResult.SKIPPED
         }
-        if (patch.sha256.isBlank()) {
-            store.note("补丁 ${patch.patchVersion} 没有下发校验值，拒绝安装")
-            return false
+        val expectedSha256 = patch.sha256.trim()
+        if (!SHA256_PATTERN.matches(expectedSha256)) {
+            store.note("补丁 ${patch.patchVersion} 没有有效的 SHA-256 校验值，拒绝安装")
+            return PatchInstallResult.SKIPPED
         }
 
-        val target = HotfixLoader.patchFile(appContext, patch.patchVersion)
+        val target = HotfixLoader.patchFile(appContext, patch.patchVersion, patch.targetVersionCode)
         target.parentFile?.mkdirs()
         val temporary = File(target.parentFile, "${target.name}.part")
         try {
             download(patch.url, temporary, patch.size)
             val actual = sha256Of(temporary)
-            if (!actual.equals(patch.sha256.trim(), ignoreCase = true)) {
-                val message = "补丁 ${patch.patchVersion} 校验不一致，期望 ${patch.sha256.take(12)}… 实际 ${actual.take(12)}…"
+            if (!actual.equals(expectedSha256, ignoreCase = true)) {
+                val message = "补丁 ${patch.patchVersion} 校验不一致，期望 ${expectedSha256.take(12)}… 实际 ${actual.take(12)}…"
                 Log.w(TAG, message)
                 store.note(message)
-                return false
+                return PatchInstallResult.SKIPPED
+            }
+            validatePatchEngine(temporary, patch.activationMode)
+            if (target.exists() && !target.delete()) {
+                store.note("补丁 ${patch.patchVersion} 无法替换损坏的旧文件")
+                return PatchInstallResult.SKIPPED
             }
             if (!temporary.renameTo(target)) {
                 store.note("补丁 ${patch.patchVersion} 无法写入存储")
-                return false
+                return PatchInstallResult.SKIPPED
             }
             // Android 14（API 34）的「Safer dynamic code loading」：targetSdk ≥ 34 时
             // 所有动态加载的 dex/jar/apk **必须先标记只读**，否则加载时系统直接抛
@@ -94,40 +123,56 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
             if (!target.setReadOnly()) {
                 store.note("补丁 ${patch.patchVersion} 无法设为只读，Android 14+ 会拒绝加载可写的 dex")
                 target.delete()
-                return false
+                return PatchInstallResult.SKIPPED
             }
         } catch (error: Throwable) {
             val message = "补丁 ${patch.patchVersion} 下载失败：${error.message ?: error.javaClass.simpleName}"
             Log.w(TAG, message, error)
             store.note(message)
-            return false
+            return PatchInstallResult.SKIPPED
         } finally {
             temporary.delete()
         }
 
+        if (patch.activationMode == PatchActivationMode.RESTART) {
+            return try {
+                store.stagePending(patch.patchVersion, patch.targetVersionCode, patch.activationMode)
+                store.note("补丁 ${patch.patchVersion} 已校验并暂存，将在下次启动时生效")
+                PatchInstallResult.PENDING_RESTART
+            } catch (error: Exception) {
+                store.note("补丁 ${patch.patchVersion} 待重启状态无法持久化，已取消安装：${error.message ?: error.javaClass.simpleName}")
+                target.delete()
+                PatchInstallResult.SKIPPED
+            }
+        }
+
+        return activateImmediately(patch, target)
+    }
+
+    private fun activateImmediately(patch: AvailablePatch, target: File): PatchInstallResult {
         // 先记状态再加载：pendingAttempt 为真意味着"这次加载还没被确认"，
         // 万一它把当前进程搞崩，下次启动就会立刻回滚。
         val previous = try {
-            store.stageReplacement(patch.patchVersion, patch.targetVersionCode)
+            store.stageReplacement(patch.patchVersion, patch.targetVersionCode, patch.activationMode)
         } catch (error: Exception) {
             store.note("补丁 ${patch.patchVersion} 状态无法持久化，已取消加载：${error.message ?: error.javaClass.simpleName}")
             target.delete()
-            return false
+            return PatchInstallResult.SKIPPED
         }
-        val ok = HotfixLoader.applyNow(appContext, patch.patchVersion)
+        val ok = HotfixLoader.applyNow(appContext, patch.patchVersion, patch.targetVersionCode)
         if (!ok) {
             try {
                 store.restoreAfterFailedReplacement(previous, patch.patchVersion, patch.targetVersionCode)
             } catch (error: Exception) {
                 store.note("补丁 ${patch.patchVersion} 加载失败，旧补丁状态恢复失败：${error.message ?: error.javaClass.simpleName}")
-                return false
+                return PatchInstallResult.SKIPPED
             }
         }
         store.note(
             if (ok) "补丁 ${patch.patchVersion} 已加载生效"
             else "补丁 ${patch.patchVersion} 加载失败：${store.failureReason() ?: "原因未记录"}",
         )
-        return ok
+        return if (ok) PatchInstallResult.ACTIVATED else PatchInstallResult.SKIPPED
     }
 
     /**
@@ -150,6 +195,8 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
         failureReason = store.failureReason(),
         lastOutcome = store.lastOutcome(),
         lastOutcomeAt = store.lastOutcomeAt(),
+        activationMode = store.activationMode(),
+        pendingPatchVersion = store.pendingPatchVersion(),
     )
 
     /** 清除"失败过"的记忆，让下次检查更新重新尝试同一个补丁。 */
@@ -226,11 +273,37 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
     private companion object {
         const val TAG = "Hotfix"
         const val MAX_PATCH_SIZE = 32L * 1024 * 1024
+        val SHA256_PATTERN = Regex("[a-fA-F0-9]{64}")
         val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         // 多个管理器/Installer 实例也不能并发写同一个 .part 文件或相互覆盖失败恢复。
         val installationLock = Any()
     }
 }
+
+/** The mode marker prevents a method-dispatch DEX from being silently accepted as a class overlay. */
+internal fun validatePatchEngine(file: File, requestedMode: PatchActivationMode) {
+    val marker = try {
+        ZipFile(file).use { zip ->
+            val entry = zip.getEntry("META-INF/hotupdate-engine") ?: return@use null
+            zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readLine()?.trim()?.lowercase() }
+        }
+    } catch (error: Exception) {
+        if (requestedMode == PatchActivationMode.RESTART) {
+            throw IOException("重启模式补丁必须是带有引擎标记的 DEX 补丁包", error)
+        }
+        return // Legacy immediate payloads may be raw DEX or old unmarked ZIP files.
+    }
+    val actualMode = when (marker) {
+        null, "immediate" -> PatchActivationMode.IMMEDIATE
+        "restart" -> PatchActivationMode.RESTART
+        else -> throw IOException("补丁引擎标记无效：$marker")
+    }
+    if (actualMode != requestedMode) {
+        throw IOException("补丁内容是 $actualMode 格式，服务端声明为 $requestedMode，拒绝安装")
+    }
+}
+
+enum class PatchInstallResult { SKIPPED, ACTIVATED, PENDING_RESTART }
 
 /** Read a patch response with hard byte and optional server-declared length limits. */
 internal fun copyPatchPayload(input: InputStream, output: OutputStream, expectedSize: Long, maxSize: Long): Long {

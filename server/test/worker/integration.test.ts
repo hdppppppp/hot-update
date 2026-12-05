@@ -23,6 +23,7 @@ type Bootstrap = {
     targetVersionCode?: number;
     url?: string;
     sha256?: string;
+    activationMode?: "immediate" | "restart";
   };
   config: Record<string, string>;
   configVersion: number;
@@ -208,6 +209,7 @@ describe("multi-app metadata and update selection", () => {
     await successful(await linkPatch({ patchVersion: 2, rollout: 0 }));
     await successful(await linkPatch({ channel: "beta", patchVersion: 8 }));
     expect((await bootstrap()).patch).toMatchObject({ available: true, targetVersionCode: 1, patchVersion: 1, sha256: SHA });
+    expect((await bootstrap()).patch.activationMode).toBe("immediate");
     expect((await bootstrap({ versionCode: 2 })).patch.available).toBe(false);
     expect((await bootstrap({}, "reader")).patch.available).toBe(false);
     expect((await bootstrap({ channel: "beta" })).patch.patchVersion).toBe(8);
@@ -217,6 +219,19 @@ describe("multi-app metadata and update selection", () => {
     expect((await bootstrap()).patch.patchVersion).toBe(1);
     await successful(await linkRelease());
     expect((await bootstrap()).patch.available).toBe(false);
+  });
+
+  it("preserves the activation mode as immutable patch artifact metadata", async () => {
+    await createApp();
+    await successful(await linkPatch({ activationMode: "restart" }));
+    expect((await bootstrap()).patch.activationMode).toBe("restart");
+
+    const conflict = await linkPatch({ activationMode: "immediate" });
+    expect(conflict.status).toBe(409);
+    expect((await bootstrap()).patch.activationMode).toBe("restart");
+
+    const invalid = await linkPatch({ patchVersion: 2, activationMode: "later" });
+    expect(invalid.status).toBe(400);
   });
 
   it("keeps patch versions within Android's positive Int range for publication, rollout, and downloads", async () => {

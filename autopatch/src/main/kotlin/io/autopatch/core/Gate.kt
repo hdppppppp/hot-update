@@ -17,17 +17,22 @@ data class GateConfig(
     val allowedPackagePrefixes: List<String> = emptyList(),
 )
 
+/** Runtime strategy used for the generated patch payload. */
+enum class PatchEngine { IMMEDIATE, RESTART }
+
 sealed interface Verdict {
     /**
      * 可热修。
      * @param patchableKeys 需要生成补丁实现的方法键（= 变化且合规的方法）
      * @param bundledNewClasses 会随补丁 DEX 一起打包的新类（自包含，宿主没有）
+     * @param overlayClasses restart 引擎需要以 head 定义覆盖的整类集合
      * @param warnings 不阻断但必须人工确认的点（如 inline 函数无法自动识别）
      */
     data class Eligible(
         val patchableKeys: List<String>,
         val bundledNewClasses: Set<String>,
         val warnings: List<String>,
+        val overlayClasses: Set<String> = emptySet(),
     ) : Verdict
 
     /** 越过热修边界，必须发整包。[reasons] 逐条说明为什么。 */
@@ -42,7 +47,13 @@ sealed interface Verdict {
  */
 object HotfixGate {
 
-    fun evaluate(diff: DiffResult, config: GateConfig = GateConfig()): Verdict {
+    fun evaluate(
+        diff: DiffResult,
+        config: GateConfig = GateConfig(),
+        engine: PatchEngine = PatchEngine.IMMEDIATE,
+    ): Verdict {
+        if (engine == PatchEngine.RESTART) return evaluateRestart(diff, config)
+
         val reasons = ArrayList<String>()
 
         // 1) 增删字段：已安装的类无法增删字段。
@@ -102,5 +113,49 @@ object HotfixGate {
         warnings += "尚未识别 Kotlin inline 函数：请人工确认改动的方法都不是 inline（inline 改动必须整包）"
 
         return Verdict.Eligible(patchable, diff.addedClasses, warnings)
+    }
+
+    private fun evaluateRestart(diff: DiffResult, config: GateConfig): Verdict {
+        if (diff.removedClasses.isNotEmpty()) {
+            return Verdict.Rejected(listOf("restart DEX 覆盖无法屏蔽基线 APK 中仍存在的类：${diff.removedClasses}，需整包"))
+        }
+
+        if (diff.applicationClasses.isNotEmpty()) {
+            return Verdict.Rejected(listOf("Application 子类在 attachBaseContext 前已加载，restart DEX 无法替换：${diff.applicationClasses}，需整包"))
+        }
+
+        val overlayClasses = (diff.changedClasses + diff.addedClasses).toSortedSet()
+        if (overlayClasses.isEmpty()) {
+            return Verdict.Rejected(listOf("base 与 head 之间没有可覆盖的 class 变化（可能只改了资源/UI/注释）"))
+        }
+
+        val outsideAllowlist = overlayClasses.filter { name ->
+            config.allowedPackagePrefixes.isNotEmpty() && config.allowedPackagePrefixes.none(name::startsWith)
+        }
+        if (outsideAllowlist.isNotEmpty()) {
+            return Verdict.Rejected(listOf("restart DEX 中的整类变化超出 --allow 包范围：$outsideAllowlist"))
+        }
+
+        val protectedPrefixes = listOf(
+            "android/", "java/", "javax/", "kotlin/", "kotlinx/", "dalvik/",
+            "com/taotao/music/hotfix/", "io/autopatch/",
+            // Bootstrap entry points (and the mode enum used by HotfixStore/HotfixLoader) are
+            // loaded while the overlay is being installed, before dexElements can be changed.
+            "com/taotao/music/update/HotUpdate", "com/taotao/music/update/PatchActivationMode",
+        )
+        val protectedClasses = overlayClasses.filter { name -> protectedPrefixes.any(name::startsWith) }
+        if (protectedClasses.isNotEmpty()) {
+            return Verdict.Rejected(listOf("restart DEX 不允许覆盖 Android/Kotlin 平台类、热修运行时或生成器类：$protectedClasses"))
+        }
+
+        val warnings = listOf(
+            "restart DEX 会替换整类定义（字段、方法和构造器一并变化），必须在 Application.attachBaseContext 且目标类尚未加载时启用",
+        )
+        return Verdict.Eligible(
+            patchableKeys = emptyList(),
+            bundledNewClasses = diff.addedClasses,
+            warnings = warnings,
+            overlayClasses = overlayClasses,
+        )
     }
 }

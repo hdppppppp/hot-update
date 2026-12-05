@@ -2,6 +2,7 @@ package com.taotao.music.hotfix
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.taotao.music.update.PatchActivationMode
 
 /**
  * 热修复的本地状态。
@@ -27,7 +28,15 @@ import android.content.SharedPreferences
 class HotfixStore internal constructor(private val preferences: SharedPreferences) {
     constructor(context: Context) : this(context.getSharedPreferences("hotfix", Context.MODE_PRIVATE))
 
-    internal data class InstalledPatch(val version: Int, val targetVersionCode: Long, val attempts: Int)
+    internal data class InstalledPatch(
+        val version: Int,
+        val targetVersionCode: Long,
+        val attempts: Int,
+        val mode: PatchActivationMode = PatchActivationMode.IMMEDIATE,
+        val pendingVersion: Int = 0,
+        val pendingTargetVersionCode: Long = 0L,
+        val pendingMode: PatchActivationMode = PatchActivationMode.IMMEDIATE,
+    )
 
     /** 当前应生效的补丁版本，0 表示没有。 */
     fun patchVersion(): Int = preferences.getInt(KEY_VERSION, 0)
@@ -35,22 +44,58 @@ class HotfixStore internal constructor(private val preferences: SharedPreference
     /** 这个补丁是给哪个应用版本做的。宿主版本不匹配时补丁必须失效。 */
     fun targetVersionCode(): Long = preferences.getLong(KEY_TARGET, 0L)
 
+    fun activationMode(): PatchActivationMode = readMode(KEY_MODE)
+
+    /** Candidate downloaded in restart mode; it is not active until the next process startup. */
+    fun pendingPatchVersion(): Int = preferences.getInt(KEY_PENDING_VERSION, 0)
+
+    fun pendingTargetVersionCode(): Long = preferences.getLong(KEY_PENDING_TARGET, 0L)
+
+    fun pendingActivationMode(): PatchActivationMode = readMode(KEY_PENDING_MODE)
+
+    internal fun pendingPatch(): InstalledPatch? = synchronized(stateLock) {
+        val version = pendingPatchVersion()
+        if (version <= 0) null else InstalledPatch(
+            version,
+            pendingTargetVersionCode(),
+            0,
+            mode = readMode(KEY_PENDING_MODE),
+        )
+    }
+
     /**
      * 记下一个刚下载好的补丁。
      *
      * [pendingAttempt] 为真表示这次会立即加载（下载完就生效那条路径），
      * 因此把尝试计数预置为 1 —— 万一它把当前进程搞崩，下次启动就能立刻回滚。
      */
-    fun install(patchVersion: Int, targetVersionCode: Long, pendingAttempt: Boolean) {
+    fun install(
+        patchVersion: Int,
+        targetVersionCode: Long,
+        pendingAttempt: Boolean,
+        mode: PatchActivationMode = PatchActivationMode.IMMEDIATE,
+    ) {
         synchronized(stateLock) {
             val previous = snapshot()
             val committed = preferences.edit()
                 .putInt(KEY_VERSION, patchVersion)
                 .putLong(KEY_TARGET, targetVersionCode)
                 .putInt(KEY_ATTEMPTS, if (pendingAttempt) 1 else 0)
+                .putString(KEY_MODE, mode.name)
+                .remove(KEY_PENDING_VERSION)
+                .remove(KEY_PENDING_TARGET)
+                .remove(KEY_PENDING_MODE)
                 .remove(KEY_FAILED)
                 .remove(KEY_FAILED_TARGET)
                 .remove(KEY_REASON)
+                .remove(KEY_HAS_PREVIOUS)
+                .remove(KEY_PREVIOUS_VERSION)
+                .remove(KEY_PREVIOUS_TARGET)
+                .remove(KEY_PREVIOUS_ATTEMPTS)
+                .remove(KEY_PREVIOUS_MODE)
+                .remove(KEY_PREVIOUS_PENDING_VERSION)
+                .remove(KEY_PREVIOUS_PENDING_TARGET)
+                .remove(KEY_PREVIOUS_PENDING_MODE)
                 .commit()
             if (!committed) {
                 // commit 失败仍会修改 SharedPreferences 的内存值，恢复它以免本进程
@@ -62,11 +107,159 @@ class HotfixStore internal constructor(private val preferences: SharedPreference
     }
 
     /** 快照与安装共用一个锁，不能遗漏恰好在替换前完成的旧补丁确认。 */
-    internal fun stageReplacement(patchVersion: Int, targetVersionCode: Long): InstalledPatch = synchronized(stateLock) {
-        val previous = InstalledPatch(this.patchVersion(), this.targetVersionCode(), attempts())
-        install(patchVersion, targetVersionCode, pendingAttempt = true)
+    internal fun stageReplacement(
+        patchVersion: Int,
+        targetVersionCode: Long,
+        mode: PatchActivationMode = PatchActivationMode.IMMEDIATE,
+    ): InstalledPatch = synchronized(stateLock) {
+        val previousState = snapshot()
+        val previous = InstalledPatch(
+            this.patchVersion(), this.targetVersionCode(), attempts(), activationMode(),
+            pendingPatchVersion(), pendingTargetVersionCode(), readMode(KEY_PENDING_MODE),
+        )
+        val committed = preferences.edit()
+            .putBoolean(KEY_HAS_PREVIOUS, true)
+            .putInt(KEY_PREVIOUS_VERSION, previous.version)
+            .putLong(KEY_PREVIOUS_TARGET, previous.targetVersionCode)
+            .putInt(KEY_PREVIOUS_ATTEMPTS, previous.attempts)
+            .putString(KEY_PREVIOUS_MODE, previous.mode.name)
+            .putInt(KEY_PREVIOUS_PENDING_VERSION, previous.pendingVersion)
+            .putLong(KEY_PREVIOUS_PENDING_TARGET, previous.pendingTargetVersionCode)
+            .putString(KEY_PREVIOUS_PENDING_MODE, previous.pendingMode.name)
+            .putInt(KEY_VERSION, patchVersion)
+            .putLong(KEY_TARGET, targetVersionCode)
+            .putInt(KEY_ATTEMPTS, 1)
+            .putString(KEY_MODE, mode.name)
+            .remove(KEY_PENDING_VERSION)
+            .remove(KEY_PENDING_TARGET)
+            .remove(KEY_PENDING_MODE)
+            .remove(KEY_FAILED)
+            .remove(KEY_FAILED_TARGET)
+            .remove(KEY_REASON)
+            .commit()
+        if (!committed) {
+            restore(previousState)
+            error("无法持久化补丁替换状态，已取消加载")
+        }
         previous
     }
+
+    /** Persist a validated restart-mode candidate without changing the currently active patch. */
+    internal fun stagePending(
+        patchVersion: Int,
+        targetVersionCode: Long,
+        mode: PatchActivationMode,
+    ) = synchronized(stateLock) {
+        require(patchVersion > 0 && targetVersionCode > 0L)
+        require(mode == PatchActivationMode.RESTART)
+        val previous = snapshot()
+        val committed = preferences.edit()
+            .putInt(KEY_PENDING_VERSION, patchVersion)
+            .putLong(KEY_PENDING_TARGET, targetVersionCode)
+            .putString(KEY_PENDING_MODE, mode.name)
+            .remove(KEY_FAILED)
+            .remove(KEY_FAILED_TARGET)
+            .remove(KEY_REASON)
+            .commit()
+        if (!committed) {
+            restore(previous)
+            error("无法持久化待重启补丁，已取消安装")
+        }
+    }
+
+    /** Promote a staged candidate only during process startup, retaining the old patch as rollback. */
+    internal fun activatePending(): InstalledPatch? = synchronized(stateLock) {
+        val candidate = pendingPatch() ?: return@synchronized null
+        val previousState = snapshot()
+        val previous = InstalledPatch(
+            patchVersion(), targetVersionCode(), attempts(), activationMode(),
+            pendingPatchVersion(), pendingTargetVersionCode(), readMode(KEY_PENDING_MODE),
+        )
+        val committed = preferences.edit()
+            .putBoolean(KEY_HAS_PREVIOUS, true)
+            .putInt(KEY_PREVIOUS_VERSION, previous.version)
+            .putLong(KEY_PREVIOUS_TARGET, previous.targetVersionCode)
+            .putInt(KEY_PREVIOUS_ATTEMPTS, previous.attempts)
+            .putString(KEY_PREVIOUS_MODE, previous.mode.name)
+            .putInt(KEY_PREVIOUS_PENDING_VERSION, previous.pendingVersion)
+            .putLong(KEY_PREVIOUS_PENDING_TARGET, previous.pendingTargetVersionCode)
+            .putString(KEY_PREVIOUS_PENDING_MODE, previous.pendingMode.name)
+            .putInt(KEY_VERSION, candidate.version)
+            .putLong(KEY_TARGET, candidate.targetVersionCode)
+            .putInt(KEY_ATTEMPTS, 0)
+            .putString(KEY_MODE, candidate.mode.name)
+            .remove(KEY_PENDING_VERSION)
+            .remove(KEY_PENDING_TARGET)
+            .remove(KEY_PENDING_MODE)
+            .remove(KEY_FAILED)
+            .remove(KEY_FAILED_TARGET)
+            .remove(KEY_REASON)
+            .commit()
+        if (!committed) {
+            restore(previousState)
+            error("无法持久化待重启补丁状态，已取消加载")
+        }
+        candidate
+    }
+
+    /** Blacklist a failed active candidate and atomically restore the previous patch, if any. */
+    internal fun rollbackFailedAttempt(failedVersion: Int, failedTarget: Long, reason: String): InstalledPatch =
+        synchronized(stateLock) {
+            check(patchVersion() == failedVersion && targetVersionCode() == failedTarget) {
+                "补丁状态已变化，不能回滚过期的补丁"
+            }
+            val hasPrevious = preferences.getBoolean(KEY_HAS_PREVIOUS, false)
+            val previous = if (hasPrevious) {
+                InstalledPatch(
+                    preferences.getInt(KEY_PREVIOUS_VERSION, 0),
+                    preferences.getLong(KEY_PREVIOUS_TARGET, 0L),
+                    preferences.getInt(KEY_PREVIOUS_ATTEMPTS, 0),
+                    readMode(KEY_PREVIOUS_MODE),
+                    preferences.getInt(KEY_PREVIOUS_PENDING_VERSION, 0),
+                    preferences.getLong(KEY_PREVIOUS_PENDING_TARGET, 0L),
+                    readMode(KEY_PREVIOUS_PENDING_MODE),
+                )
+            } else InstalledPatch(
+                0, 0L, 0, pendingVersion = pendingPatchVersion(),
+                pendingTargetVersionCode = pendingTargetVersionCode(),
+                pendingMode = readMode(KEY_PENDING_MODE),
+            )
+            // A restart candidate is copied into the rollback snapshot when it is promoted.
+            // Once that candidate fails, restore the old active patch but do not re-queue the
+            // failed candidate for the next launch.
+            val restored = if (previous.pendingVersion == failedVersion &&
+                previous.pendingTargetVersionCode == failedTarget
+            ) {
+                previous.copy(pendingVersion = 0, pendingTargetVersionCode = 0L)
+            } else {
+                previous
+            }
+            val editor = preferences.edit()
+                .putInt(KEY_FAILED, failedVersion)
+                .putLong(KEY_FAILED_TARGET, failedTarget)
+                .putString(KEY_REASON, reason)
+                .putInt(KEY_ATTEMPTS, restored.attempts)
+                .putInt(KEY_PENDING_VERSION, restored.pendingVersion)
+                .putLong(KEY_PENDING_TARGET, restored.pendingTargetVersionCode)
+                .putString(KEY_PENDING_MODE, restored.pendingMode.name)
+            if (previous.version > 0) {
+                editor.putInt(KEY_VERSION, restored.version)
+                    .putLong(KEY_TARGET, restored.targetVersionCode)
+                    .putString(KEY_MODE, restored.mode.name)
+            } else {
+                editor.remove(KEY_VERSION).remove(KEY_TARGET).remove(KEY_MODE)
+            }
+            check(editor.remove(KEY_HAS_PREVIOUS)
+                .remove(KEY_PREVIOUS_VERSION)
+                .remove(KEY_PREVIOUS_TARGET)
+                .remove(KEY_PREVIOUS_ATTEMPTS)
+                .remove(KEY_PREVIOUS_MODE)
+                .remove(KEY_PREVIOUS_PENDING_VERSION)
+                .remove(KEY_PREVIOUS_PENDING_TARGET)
+                .remove(KEY_PREVIOUS_PENDING_MODE)
+                .commit()) { "无法持久化补丁回滚状态" }
+            restored
+        }
 
     /** 分发器恢复旧版本后同步恢复其启动状态，同时保留新补丁的失败记录。 */
     internal fun restoreAfterFailedReplacement(previous: InstalledPatch, failedVersion: Int, failedTarget: Long) {
@@ -78,6 +271,18 @@ class HotfixStore internal constructor(private val preferences: SharedPreference
                 .putInt(KEY_VERSION, previous.version)
                 .putLong(KEY_TARGET, previous.targetVersionCode)
                 .putInt(KEY_ATTEMPTS, previous.attempts)
+                .putString(KEY_MODE, previous.mode.name)
+                .putInt(KEY_PENDING_VERSION, previous.pendingVersion)
+                .putLong(KEY_PENDING_TARGET, previous.pendingTargetVersionCode)
+                .putString(KEY_PENDING_MODE, previous.pendingMode.name)
+                .remove(KEY_HAS_PREVIOUS)
+                .remove(KEY_PREVIOUS_VERSION)
+                .remove(KEY_PREVIOUS_TARGET)
+                .remove(KEY_PREVIOUS_ATTEMPTS)
+                .remove(KEY_PREVIOUS_MODE)
+                .remove(KEY_PREVIOUS_PENDING_VERSION)
+                .remove(KEY_PREVIOUS_PENDING_TARGET)
+                .remove(KEY_PREVIOUS_PENDING_MODE)
                 .commit()) { "无法持久化上一个补丁的恢复状态" }
         }
     }
@@ -103,7 +308,17 @@ class HotfixStore internal constructor(private val preferences: SharedPreference
     fun confirm(patchVersion: Int) {
         synchronized(stateLock) {
             if (patchVersion <= 0 || patchVersion != this.patchVersion() || attempts() == 0) return
-            preferences.edit().putInt(KEY_ATTEMPTS, 0).apply()
+            preferences.edit()
+                .putInt(KEY_ATTEMPTS, 0)
+                .remove(KEY_HAS_PREVIOUS)
+                .remove(KEY_PREVIOUS_VERSION)
+                .remove(KEY_PREVIOUS_TARGET)
+                .remove(KEY_PREVIOUS_ATTEMPTS)
+                .remove(KEY_PREVIOUS_MODE)
+                .remove(KEY_PREVIOUS_PENDING_VERSION)
+                .remove(KEY_PREVIOUS_PENDING_TARGET)
+                .remove(KEY_PREVIOUS_PENDING_MODE)
+                .apply()
         }
     }
 
@@ -192,6 +407,18 @@ class HotfixStore internal constructor(private val preferences: SharedPreference
         val failed: Int,
         val failedTarget: Long,
         val reason: String?,
+        val mode: String,
+        val pendingVersion: Int,
+        val pendingTarget: Long,
+        val pendingMode: String,
+        val hasPrevious: Boolean,
+        val previousVersion: Int,
+        val previousTarget: Long,
+        val previousAttempts: Int,
+        val previousMode: String,
+        val previousPendingVersion: Int,
+        val previousPendingTarget: Long,
+        val previousPendingMode: String,
     )
 
     private fun snapshot() = PatchState(
@@ -201,6 +428,18 @@ class HotfixStore internal constructor(private val preferences: SharedPreference
         preferences.getInt(KEY_FAILED, 0),
         preferences.getLong(KEY_FAILED_TARGET, 0L),
         failureReason(),
+        preferences.getString(KEY_MODE, PatchActivationMode.IMMEDIATE.name) ?: PatchActivationMode.IMMEDIATE.name,
+        pendingPatchVersion(),
+        pendingTargetVersionCode(),
+        preferences.getString(KEY_PENDING_MODE, PatchActivationMode.IMMEDIATE.name) ?: PatchActivationMode.IMMEDIATE.name,
+        preferences.getBoolean(KEY_HAS_PREVIOUS, false),
+        preferences.getInt(KEY_PREVIOUS_VERSION, 0),
+        preferences.getLong(KEY_PREVIOUS_TARGET, 0L),
+        preferences.getInt(KEY_PREVIOUS_ATTEMPTS, 0),
+        preferences.getString(KEY_PREVIOUS_MODE, PatchActivationMode.IMMEDIATE.name) ?: PatchActivationMode.IMMEDIATE.name,
+        preferences.getInt(KEY_PREVIOUS_PENDING_VERSION, 0),
+        preferences.getLong(KEY_PREVIOUS_PENDING_TARGET, 0L),
+        preferences.getString(KEY_PREVIOUS_PENDING_MODE, PatchActivationMode.IMMEDIATE.name) ?: PatchActivationMode.IMMEDIATE.name,
     )
 
     private fun restore(state: PatchState) {
@@ -211,8 +450,24 @@ class HotfixStore internal constructor(private val preferences: SharedPreference
             .putInt(KEY_FAILED, state.failed)
             .putLong(KEY_FAILED_TARGET, state.failedTarget)
             .putString(KEY_REASON, state.reason)
+            .putString(KEY_MODE, state.mode)
+            .putInt(KEY_PENDING_VERSION, state.pendingVersion)
+            .putLong(KEY_PENDING_TARGET, state.pendingTarget)
+            .putString(KEY_PENDING_MODE, state.pendingMode)
+            .putBoolean(KEY_HAS_PREVIOUS, state.hasPrevious)
+            .putInt(KEY_PREVIOUS_VERSION, state.previousVersion)
+            .putLong(KEY_PREVIOUS_TARGET, state.previousTarget)
+            .putInt(KEY_PREVIOUS_ATTEMPTS, state.previousAttempts)
+            .putString(KEY_PREVIOUS_MODE, state.previousMode)
+            .putInt(KEY_PREVIOUS_PENDING_VERSION, state.previousPendingVersion)
+            .putLong(KEY_PREVIOUS_PENDING_TARGET, state.previousPendingTarget)
+            .putString(KEY_PREVIOUS_PENDING_MODE, state.previousPendingMode)
             .commit()
     }
+
+    private fun readMode(key: String): PatchActivationMode =
+        runCatching { PatchActivationMode.valueOf(preferences.getString(key, null) ?: "") }
+            .getOrDefault(PatchActivationMode.IMMEDIATE)
 
     private companion object {
         // HotfixLoader 与 HotfixInstaller 各有一个 Store 实例，实例锁无法保护它们之间
@@ -221,6 +476,18 @@ class HotfixStore internal constructor(private val preferences: SharedPreference
         const val KEY_VERSION = "patch_version"
         const val KEY_TARGET = "target_version_code"
         const val KEY_ATTEMPTS = "load_attempts"
+        const val KEY_MODE = "patch_activation_mode"
+        const val KEY_PENDING_VERSION = "pending_patch_version"
+        const val KEY_PENDING_TARGET = "pending_patch_target_version_code"
+        const val KEY_PENDING_MODE = "pending_patch_activation_mode"
+        const val KEY_HAS_PREVIOUS = "has_previous_patch"
+        const val KEY_PREVIOUS_VERSION = "previous_patch_version"
+        const val KEY_PREVIOUS_TARGET = "previous_patch_target_version_code"
+        const val KEY_PREVIOUS_ATTEMPTS = "previous_patch_attempts"
+        const val KEY_PREVIOUS_MODE = "previous_patch_activation_mode"
+        const val KEY_PREVIOUS_PENDING_VERSION = "previous_pending_patch_version"
+        const val KEY_PREVIOUS_PENDING_TARGET = "previous_pending_patch_target_version_code"
+        const val KEY_PREVIOUS_PENDING_MODE = "previous_pending_patch_activation_mode"
         const val KEY_FAILED = "failed_version"
         const val KEY_FAILED_TARGET = "failed_target_version_code"
         const val KEY_REASON = "failure_reason"

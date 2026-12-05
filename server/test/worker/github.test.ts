@@ -20,7 +20,7 @@ type Asset = { id: number; name: string; browser_download_url: string; size: num
 type Manifest = {
   schemaVersion: number; appId: string; packageName: string;
   release?: { asset: string; versionCode: number; versionName: string; minSdk?: number; sha256?: string; releaseNote?: string };
-  patches?: Array<{ asset: string; targetVersionCode: number; patchVersion: number; sha256?: string; note?: string }>;
+  patches?: Array<{ asset: string; targetVersionCode: number; patchVersion: number; sha256?: string; note?: string; activationMode?: "immediate" | "restart" }>;
 };
 type Event = {
   action: string;
@@ -29,7 +29,7 @@ type Event = {
 };
 type Publication = { event: Event; manifest: Manifest; text: string; manifestUrl: string };
 type Release = { version_code: number; version_name: string; apk_url: string; apk_sha256: string; apk_size: number; release_note: string; rollout_percent: number; min_sdk: number; enabled: number };
-type Patch = { target_version_code: number; patch_version: number; patch_url: string; patch_sha256: string; patch_size: number; note: string; rollout_percent: number; enabled: number };
+type Patch = { target_version_code: number; patch_version: number; patch_url: string; patch_sha256: string; patch_size: number; note: string; activation_mode: "immediate" | "restart"; rollout_percent: number; enabled: number };
 
 async function request(path: string, init: RequestInit = {}) {
   return SELF.fetch(new URL(path, ORIGIN).href, init);
@@ -206,7 +206,9 @@ describe("GitHub Release webhook synchronization", () => {
     const cachedBeforePublish = await request(`${base()}/bootstrap?versionCode=1&sdk=35&deviceId=test-device`);
     expect((await success<{ update: { available: boolean } }>(cachedBeforePublish)).update.available).toBe(false);
     expect(await env.UPDATE_CACHE.get("bootstrap:v1:music:release:0")).not.toBeNull();
-    const item = await publication();
+    const item = await publication(manifest({
+      patches: [{ asset: "patch.apk", targetVersionCode: 1, patchVersion: 1, note: "修复播放问题", activationMode: "restart" }],
+    }));
     const fetch = upstream(item);
     const raw = JSON.stringify(item.event, null, 2).replace(/\n/g, "\r\n") + "\r\n";
     const deliveryId = crypto.randomUUID();
@@ -219,6 +221,7 @@ describe("GitHub Release webhook synchronization", () => {
     expect(await patches()).toMatchObject([{
       target_version_code: 1, patch_version: 1, patch_url: item.event.release.assets[2]!.browser_download_url,
       patch_sha256: PATCH_SHA, patch_size: 567, note: "修复播放问题", rollout_percent: 100, enabled: 1,
+      activation_mode: "restart",
     }]);
     const bootstrap = await success<{ update: { available: boolean; versionCode?: number }; patch: { available: boolean } }>(
       await request(`${base()}/bootstrap?versionCode=1&sdk=35&deviceId=test-device`),

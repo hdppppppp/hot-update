@@ -25,7 +25,11 @@ data class AvailablePatch(
     val size: Long,
     val sha256: String,
     val note: String,
+    val activationMode: PatchActivationMode = PatchActivationMode.IMMEDIATE,
 )
+
+/** When a verified patch is made active by the host process. */
+enum class PatchActivationMode { IMMEDIATE, RESTART }
 
 /** `bootstrap` 接口的完整返回：更新信息 + 热修复补丁 + 远程配置。 */
 data class BootstrapResult(

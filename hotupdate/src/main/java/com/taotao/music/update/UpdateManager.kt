@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.taotao.music.hotfix.HotfixInstaller
+import com.taotao.music.hotfix.PatchInstallResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -110,6 +111,10 @@ class UpdateManager(
     private val _activePatchVersionFlow = MutableStateFlow(initialPatchVersion)
     val activePatchVersionFlow: StateFlow<Int> = _activePatchVersionFlow.asStateFlow()
 
+    /** Restart-mode candidate downloaded and waiting for the next process start; 0 means none. */
+    private val _pendingPatchVersionFlow = MutableStateFlow(0)
+    val pendingPatchVersionFlow: StateFlow<Int> = _pendingPatchVersionFlow.asStateFlow()
+
     private val patchConfirmation = PatchConfirmation(scope, initialPatchVersion) { version -> hotfix.confirm(version) }
 
     init {
@@ -168,13 +173,18 @@ class UpdateManager(
             result.patch?.let { patch ->
                 withContext(Dispatchers.IO) {
                     val currentVersion = _activePatchVersionFlow.value
-                    if (hotfix.install(patch, installedVersionCode, currentVersion)) {
-                        // 在回到调用者前记录加载结果；调用者取消不能丢掉已经生效补丁的确认。
-                        _activePatchVersionFlow.value = patch.patchVersion
-                        patchConfirmation.activated(patch.patchVersion)
-                    } else if (currentVersion > 0 && patch.patchVersion > currentVersion) {
-                        // 替换期间旧版本的确认可能被存储层版本保护忽略；恢复后重新观察旧补丁。
-                        patchConfirmation.activated(currentVersion)
+                    when (hotfix.installWithResult(patch, installedVersionCode, currentVersion)) {
+                        PatchInstallResult.ACTIVATED -> {
+                            // 在回到调用者前记录加载结果；调用者取消不能丢掉已经生效补丁的确认。
+                            _activePatchVersionFlow.value = patch.patchVersion
+                            _pendingPatchVersionFlow.value = 0
+                            patchConfirmation.activated(patch.patchVersion)
+                        }
+                        PatchInstallResult.PENDING_RESTART -> _pendingPatchVersionFlow.value = patch.patchVersion
+                        PatchInstallResult.SKIPPED -> if (currentVersion > 0 && patch.patchVersion > currentVersion) {
+                            // 替换期间旧版本的确认可能被存储层版本保护忽略；恢复后重新观察旧补丁。
+                            patchConfirmation.activated(currentVersion)
+                        }
                     }
                 }
             }

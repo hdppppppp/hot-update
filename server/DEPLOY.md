@@ -144,6 +144,7 @@ npm run deploy
       "asset": "patch-3.apk",
       "targetVersionCode": 119,
       "patchVersion": 3,
+      "activationMode": "restart",
       "note": "修复 119 基线的播放问题"
     }
   ]
@@ -153,6 +154,7 @@ npm run deploy
 `asset` 必须精确引用**同一个 Release** 已上传资产的文件名，整包只接受 `.apk`，补丁接受 `.apk` / `.zip` / `.dex` / `.jar`。
 `versionCode`、`targetVersionCode` 为正整数，`patchVersion` 为 1–2147483647，同一基线内递增。
 补丁须针对所选应用的准确基线生成，只有与客户端已安装 `versionCode` 完全相等时才下发。
+`activationMode` 可选 `immediate`（默认）或 `restart`。前者必须上传即时分发引擎生成的补丁；后者必须上传带 `META-INF/hotupdate-engine` 标记的整类 DEX 覆盖包。生效模式与补丁文件绑定，同一基线的同一 `patchVersion` 不可切换模式；修改格式或内容须递增补丁号。
 
 整包的 `minSdk`、`sha256`、`releaseNote` 及补丁的 `sha256`、`note` 可省略。
 省略 `sha256` 时，从 GitHub 对应资产的 `digest`（`sha256:...`）读取；清单与 GitHub 均未提供 SHA-256 时拒绝同步。
@@ -178,7 +180,7 @@ python scripts/github-manifest.py --app-id my-app --package-name com.example.mya
 补丁可单独生成；在整包命令后附加相同补丁参数，则生成同时包含整包和一个补丁的清单：
 
 ```powershell
-python scripts/github-manifest.py --app-id my-app --package-name com.example.myapp --patch patch-3.apk --target-version-code 119 --patch-version 3 --output hotupdate.json
+python scripts/github-manifest.py --app-id my-app --package-name com.example.myapp --patch patch-3.apk --target-version-code 119 --patch-version 3 --activation-mode restart --output hotupdate.json
 ```
 
 `--release-note` / `--patch-note` 可添加说明。脚本流式读取本地文件计算 SHA-256，清单中的 `asset` 使用文件名；

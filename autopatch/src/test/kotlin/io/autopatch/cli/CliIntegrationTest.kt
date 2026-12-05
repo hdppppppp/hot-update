@@ -1,6 +1,7 @@
 package io.autopatch.cli
 
 import io.autopatch.core.GateConfig
+import io.autopatch.core.PatchEngine
 import io.autopatch.emit.EmitConfig
 import io.autopatch.testhost.Calc
 import io.autopatch.testhost.PatchEntry
@@ -13,7 +14,9 @@ import org.objectweb.asm.tree.InsnNode
 import java.io.File
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -98,6 +101,43 @@ class CliIntegrationTest {
             .getDeclaredConstructor().newInstance() as PatchEntry
         val value = entry.dispatcher().dispatch("io/autopatch/testhost/Calc#add(I)I", Calc(10), arrayOf<Any?>(5))
         assertEquals(16, value)
+    }
+
+    @Test
+    fun `restart 引擎复制完整 head 类并清理旧即时补丁类`() {
+        val root = createTempDirectory("autopatch-restart-it").toFile()
+        val baseDir = File(root, "base").apply { mkdirs() }
+        val headDir = File(root, "head").apply { mkdirs() }
+        val outDir = File(root, "out").apply { mkdirs() }
+        val replaced = constClass("io/autopatch/testhost/Foo", "oldApi", 1)
+        val replacement = constClass("io/autopatch/testhost/Foo", "newApi", 2)
+        val helper = constClass("io/autopatch/testhost/NewHelper", "value", 3)
+        writeClass(baseDir, "io/autopatch/testhost/Foo", replaced)
+        writeClass(headDir, "io/autopatch/testhost/Foo", replacement)
+        writeClass(headDir, "io/autopatch/testhost/NewHelper", helper)
+        writeClass(outDir, "com/taotao/music/hotfix/generated/PatchEntryImpl", byteArrayOf(1, 2, 3))
+        writeClass(outDir, "io/autopatch/runtime/Refl", byteArrayOf(4, 5, 6))
+
+        val result = AutopatchCli.run(
+            CliRequest(
+                baseDirs = listOf(baseDir),
+                headDirs = listOf(headDir),
+                outDir = outDir,
+                gateConfig = GateConfig(allowedPackagePrefixes = listOf("io/autopatch/testhost/")),
+                emitConfig = EmitConfig(),
+                engine = PatchEngine.RESTART,
+            ),
+        )
+
+        assertTrue(result is CliResult.Generated, "restart DEX 应允许替换类并携带新增 helper：$result")
+        result as CliResult.Generated
+        assertEquals(PatchEngine.RESTART, result.engine)
+        assertTrue(result.patchableKeys.isEmpty())
+        assertEquals(listOf("io/autopatch/testhost/Foo", "io/autopatch/testhost/NewHelper"), result.overlayClasses)
+        assertContentEquals(replacement, File(outDir, "io/autopatch/testhost/Foo.class").readBytes())
+        assertContentEquals(helper, File(outDir, "io/autopatch/testhost/NewHelper.class").readBytes())
+        assertFalse(File(outDir, "com/taotao/music/hotfix/generated/PatchEntryImpl.class").exists())
+        assertFalse(File(outDir, "io/autopatch/runtime/Refl.class").exists())
     }
 
     @Test

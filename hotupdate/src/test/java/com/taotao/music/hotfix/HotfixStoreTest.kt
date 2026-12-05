@@ -1,6 +1,7 @@
 package com.taotao.music.hotfix
 
 import android.content.SharedPreferences
+import com.taotao.music.update.PatchActivationMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.fail
 import org.junit.Test
@@ -109,6 +110,47 @@ class HotfixStoreTest {
 
         assertEquals(3, store.patchVersion())
         assertEquals(1, store.attempts())
+    }
+
+    @Test
+    fun restartCandidateIsStagedThenPromotedAndFailedCandidateIsNotRequeued() {
+        val preferences = MemoryPreferences()
+        val store = HotfixStore(preferences)
+        store.install(1, 71L, pendingAttempt = false)
+        store.stagePending(2, 71L, PatchActivationMode.RESTART)
+
+        assertEquals(1, store.patchVersion())
+        assertEquals(2, store.pendingPatchVersion())
+
+        val candidate = store.activatePending()
+        assertEquals(2, candidate?.version)
+        assertEquals(2, store.patchVersion())
+        assertEquals(0, store.pendingPatchVersion())
+        store.beginAttempt()
+
+        val fallback = store.rollbackFailedAttempt(2, 71L, "cold-start failure")
+
+        assertEquals(1, fallback.version)
+        assertEquals(1, store.patchVersion())
+        assertEquals(0, store.pendingPatchVersion())
+        assertEquals(2, store.failedPatchVersion(71L))
+        assertEquals(null, store.activatePending())
+    }
+
+    @Test
+    fun failedPendingCandidateCommitKeepsTheCurrentActivePatch() {
+        val preferences = MemoryPreferences()
+        val store = HotfixStore(preferences)
+        store.install(1, 71L, pendingAttempt = false)
+        preferences.failNextCommit = true
+
+        assertWriteRejected {
+            store.stagePending(2, 71L, PatchActivationMode.RESTART)
+        }
+
+        assertEquals(1, store.patchVersion())
+        assertEquals(0, store.pendingPatchVersion())
+        assertEquals(1, preferences.disk["patch_version"])
     }
 
     @Test

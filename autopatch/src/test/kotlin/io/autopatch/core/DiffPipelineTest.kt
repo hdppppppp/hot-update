@@ -6,6 +6,7 @@ import org.objectweb.asm.Label
 import org.objectweb.asm.MethodVisitor
 import org.objectweb.asm.Opcodes
 import org.objectweb.asm.Type
+import io.autopatch.core.PatchEngine
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -21,12 +22,13 @@ class DiffPipelineTest {
     private fun clazz(
         internalName: String,
         isInterface: Boolean = false,
+        superName: String = "java/lang/Object",
         methods: List<Triple<String, Int, Int>> = emptyList(), // name, access, 返回的常量
         fields: List<Pair<String, String>> = emptyList(),      // name, desc
     ): ByteArray {
         val cw = ClassWriter(0)
         val access = Opcodes.ACC_PUBLIC or if (isInterface) Opcodes.ACC_INTERFACE or Opcodes.ACC_ABSTRACT else 0
-        cw.visit(Opcodes.V21, access, internalName, null, "java/lang/Object", null)
+        cw.visit(Opcodes.V21, access, internalName, null, superName, null)
         for ((name, desc) in fields) {
             cw.visitField(Opcodes.ACC_PRIVATE, name, desc, null, null).visitEnd()
         }
@@ -87,6 +89,112 @@ class DiffPipelineTest {
         val bytes = clazz("com/app/data/Foo", methods = listOf(Triple("bar", Opcodes.ACC_PUBLIC, 1)))
         val d = diff(scanOf(bytes), scanOf(bytes))
         assertTrue(d.methodChanges.isEmpty())
+        assertTrue(d.changedClasses.isEmpty())
+    }
+
+    @Test
+    fun `restart 引擎允许整类的字段方法与新增辅助类变化`() {
+        val base = scanOf(clazz("com/app/data/Foo", methods = listOf(Triple("bar", Opcodes.ACC_PUBLIC, 1))))
+        val head = scanOf(
+            clazz(
+                "com/app/data/Foo",
+                methods = listOf(
+                    Triple("bar", Opcodes.ACC_PUBLIC, 2),
+                    Triple("newApi", Opcodes.ACC_PUBLIC, 3),
+                ),
+                fields = listOf("cache" to "Ljava/lang/String;"),
+            ),
+            clazz("com/app/data/NewHelper", methods = listOf(Triple("value", Opcodes.ACC_PUBLIC, 4))),
+        )
+        val changes = diff(base, head)
+
+        assertTrue(HotfixGate.evaluate(changes) is Verdict.Rejected, "即时模式必须继续拒绝结构变化")
+        val verdict = HotfixGate.evaluate(
+            changes,
+            GateConfig(allowedPackagePrefixes = listOf("com/app/data/")),
+            PatchEngine.RESTART,
+        )
+
+        assertTrue(verdict is Verdict.Eligible, "restart 整类模式应接受字段、方法和新增类：$verdict")
+        verdict as Verdict.Eligible
+        assertTrue(verdict.patchableKeys.isEmpty(), "整类补丁不应发射方法分发键")
+        assertEquals(setOf("com/app/data/Foo", "com/app/data/NewHelper"), verdict.overlayClasses)
+        assertEquals(setOf("com/app/data/NewHelper"), verdict.bundledNewClasses)
+    }
+
+    @Test
+    fun `restart 引擎检测只改变父类的整类头部变化`() {
+        val base = scanOf(clazzWithBodies("com/app/data/Foo", methods = emptyList()))
+        val head = scanOf(clazzWithBodies("com/app/data/Foo", superName = "com/app/data/Base", methods = emptyList()))
+
+        val changes = diff(base, head)
+
+        assertTrue(changes.methodChanges.isEmpty())
+        assertEquals(setOf("com/app/data/Foo"), changes.changedClasses)
+        val verdict = HotfixGate.evaluate(
+            changes,
+            GateConfig(allowedPackagePrefixes = listOf("com/app/data/")),
+            PatchEngine.RESTART,
+        )
+        assertEquals(setOf("com/app/data/Foo"), (verdict as Verdict.Eligible).overlayClasses)
+    }
+
+    @Test
+    fun `restart 引擎拒绝删除类`() {
+        val base = scanOf(clazz("com/app/data/Foo"), clazz("com/app/data/Removed"))
+        val head = scanOf(clazz("com/app/data/Foo"))
+
+        val verdict = HotfixGate.evaluate(
+            diff(base, head),
+            GateConfig(allowedPackagePrefixes = listOf("com/app/data/")),
+            PatchEngine.RESTART,
+        )
+
+        assertTrue(verdict is Verdict.Rejected)
+        assertTrue((verdict as Verdict.Rejected).reasons.any { it.contains("无法屏蔽") && it.contains("Removed") })
+    }
+
+    @Test
+    fun `restart 引擎拒绝 allowlist 之外的变化类`() {
+        val base = scanOf(clazz("com/app/ui/Screen", methods = listOf(Triple("render", Opcodes.ACC_PUBLIC, 1))))
+        val head = scanOf(clazz("com/app/ui/Screen", methods = listOf(Triple("render", Opcodes.ACC_PUBLIC, 2))))
+
+        val verdict = HotfixGate.evaluate(
+            diff(base, head),
+            GateConfig(allowedPackagePrefixes = listOf("com/app/data/")),
+            PatchEngine.RESTART,
+        )
+
+        assertTrue(verdict is Verdict.Rejected)
+        assertTrue((verdict as Verdict.Rejected).reasons.any { it.contains("--allow") && it.contains("com/app/ui/Screen") })
+    }
+
+    @Test
+    fun `restart 引擎拒绝已在 attachBaseContext 前加载的 Application 子类`() {
+        val base = scanOf(clazz("com/app/MyApplication", superName = "android/app/Application"))
+        val head = scanOf(clazz("com/app/MyApplication", superName = "android/app/Application", methods = listOf(Triple("init", Opcodes.ACC_PUBLIC, 1))))
+
+        val verdict = HotfixGate.evaluate(
+            diff(base, head),
+            GateConfig(allowedPackagePrefixes = listOf("com/app/")),
+            PatchEngine.RESTART,
+        )
+
+        assertTrue(verdict is Verdict.Rejected)
+        assertTrue((verdict as Verdict.Rejected).reasons.any { it.contains("Application 子类") })
+    }
+
+    @Test
+    fun `restart 引擎拒绝覆盖平台和热修运行时类`() {
+        listOf("com/taotao/music/hotfix/HotfixStore", "com/taotao/music/update/PatchActivationMode").forEach { name ->
+            val base = scanOf(clazz(name, methods = listOf(Triple("read", Opcodes.ACC_PUBLIC, 1))))
+            val head = scanOf(clazz(name, methods = listOf(Triple("read", Opcodes.ACC_PUBLIC, 2))))
+
+            val verdict = HotfixGate.evaluate(diff(base, head), GateConfig(), PatchEngine.RESTART)
+
+            assertTrue(verdict is Verdict.Rejected)
+            assertTrue((verdict as Verdict.Rejected).reasons.any { it.contains("热修运行时") })
+        }
     }
 
     @Test

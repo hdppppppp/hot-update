@@ -16,16 +16,20 @@ import kotlinx.coroutines.launch
  * Kotlin 客户端（同仓库的其它 App、外部接入方）以最小代码量获得完整热更新能力：
  *
  * ```kotlin
- * // ① Application.onCreate 里尽早调用（补丁要赶在首个业务调用前生效）：
- * val active = HotUpdate.installPatches(this)
+ * // ① Application.attachBaseContext 里、super 调用之后尽早调用：
+ * override fun attachBaseContext(base: Context) {
+ *     super.attachBaseContext(base)
+ *     activePatchVersion = HotUpdate.installPatches(this)
+ * }
  *
- * // ② 拿到管理器后挂进状态层（Compose 状态可直接观察）：
- * val hotUpdate = HotUpdate.create(this, myHost, initialPatchVersion = active)
+ * // ② Application.onCreate 再创建管理器（Compose 状态可直接观察）：
+ * val hotUpdate = HotUpdate.create(this, myHost, initialPatchVersion = activePatchVersion)
  * scope.launch { hotUpdate.updateManager.check() }
  * ```
  *
  * 两条**不能省**的纪律（与桃桃主 App 的用法一致）：
- * - `installPatches` 必须在 `Application.onCreate` 里调用，晚于第一次业务调用就白打了；
+ * - `installPatches` 必须尽量在 `Application.attachBaseContext` 里调用；重启模式会替换
+ *   整个类定义，晚于目标类首次加载后无法替换它。Application 自身已在此之前加载，不能被补丁替换；
  * - `confirmPatch` 必须在应用平稳跑起来之后调用（自愈机制的另一半），不要刚启动就调。
  *
  * 依赖方向保持 app -> 模块：门面只认 [UpdateHost] / [UpdateConfigStore] 契约，
@@ -36,7 +40,9 @@ object HotUpdate {
     /**
      * 启动期补丁加载（等价于原宿主直接调 `HotfixLoader.apply`）。
      *
-     * 在 `Application.onCreate` 里调用，返回本次启动生效的补丁版本（0 表示没有）。
+     * 在 `Application.attachBaseContext` 调用 `super.attachBaseContext(base)` 之后尽早调用，
+     * 返回本次启动生效的补丁版本（0 表示没有）。这是重启模式注入整类 DEX 的启动时机；
+     * 已加载的类无法被替换。
      * 把返回值交给 [UpdateManager] 的 `initialPatchVersion` 或 [create] 的同名参数，
      * 避免启动时已加载的补丁被误判成「有新补丁」再下载一遍。
      */

@@ -16,6 +16,7 @@ export type Release = {
 export type Patch = {
   id: number; app_id: string; channel: string; target_version_code: number; patch_version: number;
   patch_file: string; patch_url: string; patch_size: number; patch_sha256: string; note: string;
+  activation_mode: "immediate" | "restart";
   rollout_percent: number; enabled: number; published_at: number;
 };
 export type Config = { key: string; value: string; min_version_code: number | null; max_version_code: number | null };

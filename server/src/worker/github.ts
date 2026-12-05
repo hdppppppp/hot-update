@@ -9,7 +9,7 @@ type Delivery = { payload_sha256: string; status: "synced" | "failed" };
 type Asset = { name: string; url: string; size: number; digest?: string };
 type Publication = {
   kind: "release" | "patch"; version: number; target?: number; name?: string; minSdk?: number;
-  asset: Asset; checksum: string; note: string;
+  asset: Asset; checksum: string; note: string; activationMode?: "immediate" | "restart";
 };
 const repoPattern = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})\/[a-zA-Z0-9_.-]{1,100}$/;
 const webhookPath = (appId: string) => `/api/v1/apps/${appId}/webhooks/github`;
@@ -235,8 +235,11 @@ function parseManifest(manifest: Record<string, unknown>, assets: Map<string, As
     if (!Array.isArray(manifest.patches) || manifest.patches.length > 20) fail(400, "patches 必须是最多 20 个补丁的数组");
     for (const entry of manifest.patches) {
       const item = object(entry, "patch");
+      const activationMode = item.activationMode ?? "immediate";
+      if (activationMode !== "immediate" && activationMode !== "restart") fail(400, "patch.activationMode 必须是 immediate 或 restart");
       publications.push({ kind: "patch", target: integer(item.targetVersionCode, "targetVersionCode"),
-        version: integer(item.patchVersion, "patchVersion", 1, 2_147_483_647), ...assetFor(item, true), note: text(item.note ?? defaultNote, "note") });
+        version: integer(item.patchVersion, "patchVersion", 1, 2_147_483_647), ...assetFor(item, true),
+        note: text(item.note ?? defaultNote, "note"), activationMode });
     }
   }
   if (!publications.length) fail(400, "更新清单至少需要一个整包或补丁");
@@ -249,9 +252,12 @@ async function checkConflicts(db: D1Database, appId: string, channel: string, pu
   for (const item of publications) {
     const statement = item.kind === "release"
       ? db.prepare("SELECT apk_sha256 AS checksum FROM releases WHERE app_id = ? AND channel = ? AND version_code = ?").bind(appId, channel, item.version)
-      : db.prepare("SELECT patch_sha256 AS checksum FROM patches WHERE app_id = ? AND channel = ? AND target_version_code = ? AND patch_version = ?").bind(appId, channel, item.target!, item.version);
-    const existing = await statement.first<{ checksum: string }>();
+      : db.prepare("SELECT patch_sha256 AS checksum, activation_mode FROM patches WHERE app_id = ? AND channel = ? AND target_version_code = ? AND patch_version = ?").bind(appId, channel, item.target!, item.version);
+    const existing = await statement.first<{ checksum: string; activation_mode?: "immediate" | "restart" }>();
     if (existing && existing.checksum !== item.checksum) fail(409, "同版本的文件不可替换，请增加 versionCode 或 patchVersion");
+    if (item.kind === "patch" && existing?.activation_mode && existing.activation_mode !== (item.activationMode ?? "immediate")) {
+      fail(409, "补丁生效方式不可变更，请增加 patchVersion");
+    }
   }
 }
 
@@ -263,8 +269,8 @@ function insertPublication(db: D1Database, appId: string, channel: string, rollo
      apk_sha256 = CASE WHEN releases.apk_sha256 = excluded.apk_sha256 THEN releases.apk_sha256 ELSE NULL END`,
   ).bind(appId, channel, item.version, item.name!, item.asset.url, item.asset.size, item.checksum, item.note, rollout, item.minSdk!, Date.now());
   return db.prepare(
-    `INSERT INTO patches(app_id, channel, target_version_code, patch_version, patch_url, patch_size, patch_sha256, note, rollout_percent, enabled, published_at)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?) ON CONFLICT(app_id, channel, target_version_code, patch_version) DO UPDATE SET
+    `INSERT INTO patches(app_id, channel, target_version_code, patch_version, patch_url, patch_size, patch_sha256, note, activation_mode, rollout_percent, enabled, published_at)
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?) ON CONFLICT(app_id, channel, target_version_code, patch_version) DO UPDATE SET
      patch_sha256 = CASE WHEN patches.patch_sha256 = excluded.patch_sha256 THEN patches.patch_sha256 ELSE NULL END`,
-  ).bind(appId, channel, item.target!, item.version, item.asset.url, item.asset.size, item.checksum, item.note, rollout, Date.now());
+  ).bind(appId, channel, item.target!, item.version, item.asset.url, item.asset.size, item.checksum, item.note, item.activationMode ?? "immediate", rollout, Date.now());
 }

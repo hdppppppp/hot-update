@@ -23,6 +23,7 @@ export type PatchDescriptor =
       size: number;
       sha256: string;
       note: string;
+      activationMode: "immediate" | "restart";
     };
 
 export type BootstrapData = {

@@ -47,11 +47,15 @@ class MyApp : Application() {
     var startupPatchVersion: Int = 0
         private set
 
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        // 最早挂入宿主 ClassLoader；重启模式要求目标类尚未加载。
+        startupPatchVersion = HotUpdate.installPatches(this)
+    }
+
     override fun onCreate() {
         super.onCreate()
-        // ① 尽早加载已安装补丁，返回本次生效的补丁版本
-        startupPatchVersion = HotUpdate.installPatches(this)
-        // ② 创建管理器并检查更新
+        // 创建管理器并检查更新
         hotUpdate = HotUpdate.create(this, MyUpdateHost(this), initialPatchVersion = startupPatchVersion)
         hotUpdate.launchCheck()
     }

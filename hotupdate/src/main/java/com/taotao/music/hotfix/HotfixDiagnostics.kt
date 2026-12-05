@@ -25,6 +25,8 @@ data class HotfixDiagnostics(
     val failureReason: String?,
     val lastOutcome: String?,
     val lastOutcomeAt: Long,
+    val activationMode: com.taotao.music.update.PatchActivationMode = com.taotao.music.update.PatchActivationMode.IMMEDIATE,
+    val pendingPatchVersion: Int = 0,
 ) {
     /** 是否卡在"失败过所以不再重试"的状态 —— 界面据此决定要不要显示清除入口。 */
     val isBlockedByFailure: Boolean get() = failedPatchVersion != 0
@@ -32,6 +34,8 @@ data class HotfixDiagnostics(
     /** 一句话概括，用作设置项右侧的值。 */
     val summary: String
         get() = when {
+            pendingPatchVersion != 0 && activePatchVersion != 0 -> "已生效 v$activePatchVersion，待重启 v$pendingPatchVersion"
+            pendingPatchVersion != 0 -> "v$pendingPatchVersion 待重启"
             activePatchVersion != 0 -> "已生效 v$activePatchVersion"
             isBlockedByFailure -> "v$failedPatchVersion 失败"
             else -> "无"

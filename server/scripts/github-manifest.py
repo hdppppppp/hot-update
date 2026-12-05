@@ -96,6 +96,8 @@ def parser():
     patch.add_argument("--target-version-code", type=int, help="补丁对应的精确基线 versionCode")
     patch.add_argument("--patch-version", type=int, help="同一基线内递增的补丁号")
     patch.add_argument("--patch-note", help="可选补丁说明")
+    patch.add_argument("--activation-mode", choices=("immediate", "restart"), default="immediate",
+                       help="补丁生效方式：immediate 或 restart（默认 immediate）")
     return cli
 
 
@@ -114,6 +116,8 @@ def manifest(args):
         args.target_version_code, args.patch_version, args.patch_note,
     )):
         raise ValueError("补丁版本或说明参数需要同时提供 --patch")
+    if not args.patch and args.activation_mode != "immediate":
+        raise ValueError("--activation-mode restart 需要同时提供 --patch")
 
     result = {"schemaVersion": 1, "appId": args.app_id, "packageName": args.package_name}
     input_paths = []
@@ -151,6 +155,7 @@ def manifest(args):
         entry = {"asset": patch.name,
                  "targetVersionCode": integer(args.target_version_code, "--target-version-code"),
                  "patchVersion": integer(args.patch_version, "--patch-version", maximum=MAX_PATCH_VERSION),
+                 "activationMode": args.activation_mode,
                  "sha256": checksum(patch)}
         if args.patch_note is not None:
             if len(args.patch_note) > 16_384:

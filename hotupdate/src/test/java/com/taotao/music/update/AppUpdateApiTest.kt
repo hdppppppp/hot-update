@@ -70,7 +70,7 @@ class AppUpdateApiTest {
     @Test fun appIdSelectsApplicationAndPreservesTheBootstrapContract() {
         host.appId = "taotao.music_2-beta"
         host.token = "app-token"
-        body = """{"code":0,"data":{"update":{"available":true,"versionCode":72,"versionName":"1.2","apkUrl":"https://updates.example.com/music.apk","forced":true,"minSupportedVersionCode":70},"patch":{"available":true,"targetVersionCode":71,"patchVersion":2,"url":"https://updates.example.com/music.dex","sha256":"ABCDEF"},"config":{"notice":"你好"},"configVersion":3}}"""
+        body = """{"code":0,"data":{"update":{"available":true,"versionCode":72,"versionName":"1.2","apkUrl":"https://updates.example.com/music.apk","forced":true,"minSupportedVersionCode":70},"patch":{"available":true,"targetVersionCode":71,"patchVersion":2,"url":"https://updates.example.com/music.dex","sha256":"ABCDEF","activationMode":"restart"},"config":{"notice":"你好"},"configVersion":3}}"""
 
         val result = AppUpdateApi(host).bootstrap(71L, 35, "设备+1", "beta & internal")
 
@@ -85,9 +85,18 @@ class AppUpdateApiTest {
         assertEquals(70L, result.minSupportedVersionCode)
         assertEquals(71L, result.patch?.targetVersionCode)
         assertEquals(2, result.patch?.patchVersion)
+        assertEquals(PatchActivationMode.RESTART, result.patch?.activationMode)
         assertEquals("abcdef", result.patch?.sha256)
         assertEquals("你好", result.config["notice"])
         assertEquals(3L, result.configVersion)
+    }
+
+    @Test fun olderServerPatchDescriptorsDefaultToImmediateActivation() {
+        body = """{"code":0,"data":{"patch":{"available":true,"targetVersionCode":71,"patchVersion":1,"url":"https://updates.example.com/patch.apk","sha256":"${"a".repeat(64)}"}}}"""
+
+        val result = AppUpdateApi(host).bootstrap(71L, 35, "d")
+
+        assertEquals(PatchActivationMode.IMMEDIATE, result.patch?.activationMode)
     }
 
     @Test fun applicationIdsAcceptTheMinimumAndMaximumLength() {

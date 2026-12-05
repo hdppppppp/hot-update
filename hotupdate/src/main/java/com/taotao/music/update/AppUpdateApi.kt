@@ -88,6 +88,10 @@ class AppUpdateApi(private val host: UpdateHost) {
             size = patch.optLong("size"),
             sha256 = patch.optString("sha256").lowercase(),
             note = patch.optString("note"),
+            activationMode = when (patch.optString("activationMode").lowercase()) {
+                "restart" -> PatchActivationMode.RESTART
+                else -> PatchActivationMode.IMMEDIATE
+            },
         )
     }
 

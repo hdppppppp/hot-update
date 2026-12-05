@@ -154,19 +154,23 @@ async function publishPatch(env: Env, appId: string, body: Record<string, unknow
   const note = text(body.note ?? "", "note");
   const link = httpsUrl(body.patchUrl);
   const size = integer(body.patchSize ?? 0, "patchSize", 0);
+  const activationMode = body.activationMode ?? "immediate";
+  if (activationMode !== "immediate" && activationMode !== "restart") fail(400, "activationMode 必须是 immediate 或 restart");
   const existing = await env.DB.prepare(
-    "SELECT patch_sha256 FROM patches WHERE app_id = ? AND channel = ? AND target_version_code = ? AND patch_version = ?",
-  ).bind(appId, channel, target, version).first<{ patch_sha256: string }>();
+    "SELECT patch_sha256, activation_mode FROM patches WHERE app_id = ? AND channel = ? AND target_version_code = ? AND patch_version = ?",
+  ).bind(appId, channel, target, version).first<{ patch_sha256: string; activation_mode: "immediate" | "restart" }>();
   if (existing && existing.patch_sha256 !== checksum) fail(409, "同一补丁的文件不可替换，请增加 patchVersion");
+  if (existing && existing.activation_mode !== activationMode) fail(409, "补丁生效方式不可变更，请增加 patchVersion");
   const result = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO patches(app_id, channel, target_version_code, patch_version, patch_file, patch_url, patch_size,
-         patch_sha256, note, rollout_percent, enabled, published_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         patch_sha256, note, activation_mode, rollout_percent, enabled, published_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(app_id, channel, target_version_code, patch_version) DO UPDATE SET
          patch_file = excluded.patch_file,
-         patch_url = excluded.patch_url, patch_size = excluded.patch_size, note = excluded.note, enabled = excluded.enabled
+         patch_url = excluded.patch_url, patch_size = excluded.patch_size, note = excluded.note,
+         activation_mode = excluded.activation_mode, enabled = excluded.enabled
        WHERE patches.patch_sha256 = excluded.patch_sha256`,
-    ).bind(appId, channel, target, version, "", link, size, checksum, note, rollout, enabled, Date.now()),
+    ).bind(appId, channel, target, version, "", link, size, checksum, note, activationMode, rollout, enabled, Date.now()),
     bumpUpdateVersion(env.DB, appId, channel),
   ]);
   if (!result[0]?.meta.changes) fail(409, "同一补丁的文件不可替换，请增加 patchVersion");

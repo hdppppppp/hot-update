@@ -136,13 +136,30 @@ val buildPatch by tasks.registering {
         check(dex.exists()) { "d8 没有产出 classes.dex" }
 
         val patchVersion = (project.findProperty("patchVersion") as String?)?.toIntOrNull() ?: 1
+        val patchEngine = (project.findProperty("patchEngine") as String?)?.lowercase() ?: "immediate"
+        check(patchEngine == "immediate" || patchEngine == "restart") {
+            "patchEngine 必须是 immediate 或 restart"
+        }
+        if (patchEngine == "restart") {
+            check(generatedPatchClasses.isPresent) {
+                "restart 模式必须显式传入 autopatch --engine restart 生成的 -PpatchClasses；不能用示例 PatchEntry"
+            }
+            check(classFiles.none { it.path.replace('\\', '/').contains("/PatchEntryImpl.class") ||
+                it.path.replace('\\', '/').endsWith("/io/autopatch/runtime/Refl.class")
+            }) { "restart 模式输入仍含即时分发器类，请重新生成整类覆盖产物" }
+        }
+        file("$outputDir/META-INF/hotupdate-engine").apply {
+            parentFile.mkdirs()
+            writeText(patchEngine + "\n", Charsets.UTF_8)
+        }
         val zip = file("$outputDir/patch-$patchVersion.apk")
         ant.withGroovyBuilder {
             "zip"("destfile" to zip.absolutePath, "compress" to true) {
                 "fileset"("dir" to outputDir.absolutePath, "includes" to "classes*.dex")
+                "zipfileset"("dir" to outputDir.absolutePath, "includes" to "META-INF/hotupdate-engine")
             }
         }
-        logger.lifecycle("补丁已生成：${zip.absolutePath}（${zip.length()} 字节，${classFiles.size} 个 class）")
+        logger.lifecycle("补丁已生成：${zip.absolutePath}（engine=$patchEngine，${zip.length()} 字节，${classFiles.size} 个 class）")
     }
 }
 

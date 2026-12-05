@@ -1,19 +1,22 @@
 package com.taotao.music.hotfix
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
+import com.taotao.music.update.PatchActivationMode
 import dalvik.system.DexClassLoader
 import java.io.File
+import java.io.IOException
+import java.lang.reflect.Array
 import java.lang.reflect.Field
 import java.lang.reflect.Modifier
 
 /**
  * 加载补丁并把分发器挂到目标类上。
  *
- * 只用 `DexClassLoader` 起一个**独立**的类加载器，不去动宿主的 `dexElements` ——
- * 那条路要求 DEX 只读（Android 14 起）、依赖 vdex/oat 生成（Android 16 上已知有问题），
- * 而且必须重启才生效。这里补丁类和宿主类是两套 Class 对象，靠 [PatchDispatcher]
- * 在方法入口分发，所以赋值完立刻生效。
+ * 即时模式用 `DexClassLoader` 起独立类加载器，不动宿主的 `dexElements`；补丁实现通过
+ * [PatchDispatcher] 在插桩方法入口分发，因此可在当前进程生效。重启模式则在启动最早期
+ * 将完整补丁 DEX 元素插到宿主 `PathClassLoader` 前面，替换目标类的整个定义。
  *
  * 在 `Application.attachBaseContext` 里调用：越早越好，晚于第一次业务调用就白打了。
  * 整个过程被 try 包住，任何异常都退回未打补丁的状态 —— 热修复失败只该让补丁失效，
@@ -39,49 +42,100 @@ object HotfixLoader {
      */
     fun apply(context: Context, installedVersionCode: Long): Int {
         val store = HotfixStore(context)
+        val previousVersion = store.patchVersion()
+        if (previousVersion > 0 && store.attempts() > 0) {
+            val previousTarget = store.targetVersionCode()
+            val pendingVersion = store.pendingPatchVersion()
+            val recoveredVersion = rollbackAndLoadPrevious(
+                context, store, previousVersion, previousTarget, installedVersionCode, "加载后启动失败",
+            )
+            // If a process died before confirming the old patch while a restart candidate was
+            // staged, recover the old patch first and still try the candidate in this startup.
+            // A failed state commit leaves the failed active version untouched; fail closed there.
+            if (pendingVersion <= 0 ||
+                (store.patchVersion() == previousVersion && store.targetVersionCode() == previousTarget)
+            ) return recoveredVersion
+        }
+
+        // Restart-mode patches are promoted here, not when they are downloaded. The store
+        // keeps the currently active patch as a durable fallback until the candidate is confirmed.
+        try {
+            store.activatePending()
+        } catch (error: Throwable) {
+            Log.e(TAG, "无法启用待重启补丁", error)
+            store.note("待重启补丁状态读取失败：${error.message ?: error.javaClass.simpleName}")
+        }
         val version = store.patchVersion()
         if (version == 0) return 0
+        return loadActive(context, store, version, store.targetVersionCode(), installedVersionCode)
+    }
 
-        // 上一次加载后没能平稳跑起来（计数没被清零），说明这个补丁有问题，直接弃用。
-        if (store.attempts() > 0) {
-            Log.w(TAG, "补丁 $version 上次加载后应用未能正常运行，已弃用")
-            store.disable(version, "加载后启动失败")
-            store.note("补丁 $version 上次加载后应用没能平稳运行，已自动回滚")
-            patchFile(context, version).delete()
-            return 0
+    private fun loadActive(
+        context: Context,
+        store: HotfixStore,
+        version: Int,
+        targetVersionCode: Long,
+        installedVersionCode: Long,
+    ): Int {
+        if (targetVersionCode != installedVersionCode) {
+            return rollbackAndLoadPrevious(
+                context, store, version, targetVersionCode, installedVersionCode,
+                "补丁目标宿主版本已变更",
+            )
         }
-
-        // 宿主升级后旧补丁必须失效：它是针对旧代码生成的，方法签名可能已经不存在。
-        if (store.targetVersionCode() != installedVersionCode) {
-            Log.i(TAG, "补丁 $version 是给版本 ${store.targetVersionCode()} 的，当前 $installedVersionCode，跳过")
-            store.disable(version, "宿主版本已变更")
-            store.note("补丁 $version 是给版本 ${store.targetVersionCode()} 的，本机已升到 $installedVersionCode，已失效")
-            patchFile(context, version).delete()
-            return 0
-        }
-
-        val file = patchFile(context, version)
+        val file = activePatchFile(context, version, targetVersionCode)
         if (!file.isFile || file.length() == 0L) {
-            store.disable(version, "补丁文件缺失")
-            store.note("补丁 $version 的文件不见了，已弃用")
-            return 0
+            return rollbackAndLoadPrevious(context, store, version, targetVersionCode, installedVersionCode, "补丁文件缺失")
         }
-
         return try {
             store.beginAttempt()
-            load(context, file)
+            if (store.activationMode() == PatchActivationMode.RESTART) {
+                prependPatchDex(context, file)
+            } else {
+                load(context, file)
+            }
             Log.i(TAG, "补丁 $version 已生效")
-            store.note("补丁 $version 启动时加载成功")
+            store.note(
+                if (store.activationMode() == PatchActivationMode.RESTART) {
+                    "补丁 $version 的整类 DEX 已在进程启动时生效"
+                } else {
+                    "补丁 $version 启动时加载成功"
+                },
+            )
             version
         } catch (error: Throwable) {
-            // 这里必须捕获 Throwable：补丁类里可能抛 NoSuchMethodError、VerifyError 之类。
             val reason = error.message ?: error.javaClass.simpleName
             Log.e(TAG, "补丁 $version 加载失败", error)
-            store.disable(version, reason)
-            store.note("补丁 $version 启动时加载失败：$reason")
-            file.delete()
-            0
+            rollbackAndLoadPrevious(context, store, version, targetVersionCode, installedVersionCode, reason)
         }
+    }
+
+    private fun rollbackAndLoadPrevious(
+        context: Context,
+        store: HotfixStore,
+        failedVersion: Int,
+        failedTarget: Long,
+        installedVersionCode: Long,
+        reason: String,
+    ): Int {
+        Log.w(TAG, "补丁 $failedVersion 启动失败，正在回滚：$reason")
+        val previous = try {
+            store.rollbackFailedAttempt(failedVersion, failedTarget, reason)
+        } catch (error: Throwable) {
+            Log.e(TAG, "无法持久化补丁回滚状态", error)
+            store.note("补丁 $failedVersion 回滚状态无法持久化：${error.message ?: error.javaClass.simpleName}")
+            return 0
+        }
+        activePatchFile(context, failedVersion, failedTarget).delete()
+        store.note("补丁 $failedVersion 加载失败，已回滚到 ${previous.version.takeIf { it > 0 }?.let { "v$it" } ?: "无补丁"}：$reason")
+        if (previous.version <= 0) return 0
+        if (previous.attempts > 0) {
+            return rollbackAndLoadPrevious(
+                context, store, previous.version, previous.targetVersionCode, installedVersionCode,
+                "回滚补丁尚未确认稳定",
+            )
+        }
+        return loadActive(context, store, previous.version, previous.targetVersionCode, installedVersionCode)
     }
 
     /**
@@ -89,8 +143,8 @@ object HotfixLoader {
      *
      * 这是 Robust 式分发相比替换 DEX 的主要好处。返回是否成功。
      */
-    fun applyNow(context: Context, patchVersion: Int): Boolean {
-        val file = patchFile(context, patchVersion)
+    fun applyNow(context: Context, patchVersion: Int, targetVersionCode: Long = HotfixStore(context).targetVersionCode()): Boolean {
+        val file = activePatchFile(context, patchVersion, targetVersionCode)
         return try {
             load(context, file)
             Log.i(TAG, "补丁 $patchVersion 已即时生效")
@@ -138,6 +192,111 @@ object HotfixLoader {
         bindings.replace(targets, dispatcher)
     }
 
+    /**
+     * Install a Tinker-style full-class DEX overlay into the app PathClassLoader.
+     *
+     * This must run from Application.attachBaseContext before patched app classes are first
+     * resolved. The patch's dex elements are prepended, so their full class definitions (including
+     * new classes, fields, constructors, and methods) win over the base APK for this process.
+     */
+    private fun prependPatchDex(context: Context, file: File) {
+        check(file.isFile && file.length() > 0L) { "整类补丁 DEX 文件缺失或为空" }
+        if (file.canWrite() && !file.setReadOnly()) error("整类补丁无法设为只读")
+
+        val classLoader = context.classLoader
+        allowHiddenApiReflection()
+        val pathList = findField(classLoader.javaClass, "pathList").get(classLoader)
+            ?: error("应用 ClassLoader 没有 pathList")
+        val elementsField = findField(pathList.javaClass, "dexElements")
+        val originalElements = elementsField.get(pathList) ?: error("应用 DEX 元素列表为空")
+        val optimizedDirectory = File(context.filesDir, "hotfix/odex").apply {
+            check(isDirectory || mkdirs()) { "无法创建补丁优化目录" }
+        }
+        val suppressed = ArrayList<IOException>()
+        val pathFiles = arrayListOf(file)
+        val makeElements = findDexElementsFactory(pathList.javaClass, classLoader)
+        val patchElements = try {
+            makeElements.first.invoke(pathList, *makeElements.second(pathFiles, optimizedDirectory, suppressed))
+        } catch (error: java.lang.reflect.InvocationTargetException) {
+            throw error.targetException
+        } ?: error("无法创建整类补丁 DEX 元素")
+        check(suppressed.isEmpty()) { "补丁 DEX 加载失败：${suppressed.joinToString { it.message.orEmpty() }}" }
+        check(Array.getLength(patchElements) > 0) { "整类补丁中没有可加载的 DEX" }
+
+        // Build the replacement array completely before touching the live class loader.
+        val combined = prependDexElements(originalElements, patchElements)
+        elementsField.set(pathList, combined)
+    }
+
+    /** Tinker-style DexPathList injection touches non-SDK members on Android P and newer. */
+    private fun allowHiddenApiReflection() {
+        if (Build.VERSION.SDK_INT < 28) return
+        val runtimeClass = Class.forName("dalvik.system.VMRuntime")
+        val runtime = runtimeClass.getDeclaredMethod("getRuntime").apply { isAccessible = true }.invoke(null)
+        val exemptions = runtimeClass.getDeclaredMethod("setHiddenApiExemptions", kotlin.Array<String>::class.java)
+            .apply { isAccessible = true }
+        try {
+            exemptions.invoke(runtime, *arrayOf(arrayOf("L")))
+        } catch (error: java.lang.reflect.InvocationTargetException) {
+            throw error.targetException
+        }
+    }
+
+    private fun findDexElementsFactory(
+        type: Class<*>,
+        classLoader: ClassLoader,
+    ): Pair<java.lang.reflect.Method, (List<File>, File, List<IOException>) -> kotlin.Array<Any?>> {
+        val names = setOf("makeDexElements", "makePathElements")
+        var current: Class<*>? = type
+        while (current != null) {
+            current.declaredMethods
+                .filter { method ->
+                    method.name in names && method.parameterTypes.size in 3..5 &&
+                    method.parameterTypes[0].isAssignableFrom(ArrayList::class.java) &&
+                    method.parameterTypes[1].isAssignableFrom(File::class.java) &&
+                    method.parameterTypes[2].isAssignableFrom(ArrayList::class.java)
+                }
+                .sortedByDescending { it.parameterTypes.size }
+                .firstOrNull { method ->
+                    method.parameterTypes.drop(3).all { parameter ->
+                        parameter.isAssignableFrom(classLoader.javaClass) ||
+                            parameter == Boolean::class.javaPrimitiveType ||
+                            parameter == Boolean::class.java
+                    }
+                }?.let { method ->
+                    method.isAccessible = true
+                    return method to { files, optimizedDirectory, suppressed ->
+                        arrayOfNulls<Any>(method.parameterTypes.size).also { arguments ->
+                            arguments.indices.forEach { index ->
+                            when (index) {
+                                    0 -> arguments[index] = files
+                                    1 -> arguments[index] = optimizedDirectory
+                                    2 -> arguments[index] = suppressed
+                                    else -> arguments[index] = if (method.parameterTypes[index] == Boolean::class.javaPrimitiveType ||
+                                    method.parameterTypes[index] == Boolean::class.java
+                                    ) false else classLoader
+                                }
+                            }
+                        }
+                    }
+                }
+            current = current.superclass
+        }
+        error("当前 Android 版本的 DexPathList 不支持补丁 DEX 注入")
+    }
+
+    private fun findField(type: Class<*>, name: String): Field {
+        var current: Class<*>? = type
+        while (current != null) {
+            runCatching { current.getDeclaredField(name) }.getOrNull()?.let {
+                it.isAccessible = true
+                return it
+            }
+            current = current.superclass
+        }
+        error("找不到类加载器字段：${type.name}.$name")
+    }
+
     internal data class FieldSlot(val field: Field) : PatchBindings.Slot {
         override fun read(): PatchDispatcher? = field.get(null) as PatchDispatcher?
 
@@ -145,7 +304,32 @@ object HotfixLoader {
         override fun write(dispatcher: PatchDispatcher?) = field.set(null, dispatcher)
     }
 
-    /** 补丁文件位置。按版本号分文件，回滚时直接删掉对应那个。 */
+    /** Legacy patch path retained for patches installed by earlier runtime versions. */
     fun patchFile(context: Context, patchVersion: Int): File =
         File(context.filesDir, "hotfix/patch-$patchVersion.apk")
+
+    /** New artifact path is scoped by the target host version, where patch numbers may repeat. */
+    fun patchFile(context: Context, patchVersion: Int, targetVersionCode: Long): File =
+        File(context.filesDir, "hotfix/patch-$targetVersionCode-v$patchVersion.apk")
+
+    private fun activePatchFile(context: Context, patchVersion: Int, targetVersionCode: Long): File {
+        val scoped = patchFile(context, patchVersion, targetVersionCode)
+        return scoped.takeIf { it.isFile } ?: patchFile(context, patchVersion)
+    }
+}
+
+/** Put all overlay elements before the base class path while preserving the runtime array type. */
+internal fun prependDexElements(baseElements: Any, patchElements: Any): Any {
+    require(baseElements.javaClass.isArray && patchElements.javaClass.isArray) { "DEX 元素必须是数组" }
+    val baseCount = Array.getLength(baseElements)
+    val patchCount = Array.getLength(patchElements)
+    val componentType = baseElements.javaClass.componentType
+    val merged = Array.newInstance(componentType, patchCount + baseCount)
+    for (index in 0 until patchCount) {
+        val element = Array.get(patchElements, index)
+        require(componentType.isInstance(element)) { "补丁 DEX 元素类型与宿主不匹配" }
+        Array.set(merged, index, element)
+    }
+    System.arraycopy(baseElements, 0, merged, patchCount, baseCount)
+    return merged
 }

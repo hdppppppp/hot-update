@@ -1,6 +1,7 @@
 package io.autopatch.cli
 
 import io.autopatch.core.GateConfig
+import io.autopatch.core.PatchEngine
 import io.autopatch.emit.EmitConfig
 import java.io.File
 import kotlin.system.exitProcess
@@ -25,7 +26,8 @@ private val DEFAULT_ALLOWED_PACKAGE_PREFIXES = listOf(
  * 用法：
  * ```
  * autopatch --base <baseClassesDir[,baseClassesDir2...]> --head <headClassesDir[,headClassesDir2...]> \
- *           --out <outDir> [--host com/taotao/music] [--allow com/taotao/music/data,com/taotao/music/player]
+ *           --out <outDir> [--engine immediate|restart] [--host com/taotao/music] \
+ *           [--allow com/taotao/music/data,com/taotao/music/player]
  * ```
  * base/head 是两份编译产物目录（release 变体的 kotlin-classes），支持逗号分隔多个
  * 模块目录 —— androidApp 与 shared 各一份，shared 的类不传进来就进不了 diff；
@@ -39,6 +41,11 @@ fun main(rawArgs: Array<String>) {
     val out = File(args.required("out"))
     val hostPrefixes = args.list("host").ifEmpty { listOf("com/taotao/music") }
     val allowPrefixes = args.list("allow").ifEmpty { DEFAULT_ALLOWED_PACKAGE_PREFIXES }
+    val engine = when (args.optional("engine")?.lowercase() ?: "immediate") {
+        "immediate" -> PatchEngine.IMMEDIATE
+        "restart" -> PatchEngine.RESTART
+        else -> error("--engine 必须是 immediate 或 restart")
+    }
 
     val request = CliRequest(
         baseDirs = baseDirs,
@@ -46,6 +53,7 @@ fun main(rawArgs: Array<String>) {
         outDir = out,
         gateConfig = GateConfig(allowedPackagePrefixes = allowPrefixes),
         emitConfig = EmitConfig(hostPackagePrefixes = hostPrefixes),
+        engine = engine,
     )
 
     when (val result = AutopatchCli.run(request)) {
@@ -55,8 +63,13 @@ fun main(rawArgs: Array<String>) {
             exitProcess(2)
         }
         is CliResult.Generated -> {
-            println("✓ 已生成补丁类，覆盖 ${result.patchableKeys.size} 个方法：")
-            result.patchableKeys.forEach { println("  - $it") }
+            if (result.engine == PatchEngine.RESTART) {
+                println("✓ 已生成重启生效整类补丁，覆盖 ${result.overlayClasses.size} 个类：")
+                result.overlayClasses.forEach { println("  - $it") }
+            } else {
+                println("✓ 已生成即时生效方法补丁，覆盖 ${result.patchableKeys.size} 个方法：")
+                result.patchableKeys.forEach { println("  - $it") }
+            }
             println("产物：")
             result.writtenFiles.forEach { println("  $it") }
             if (result.warnings.isNotEmpty()) {
@@ -77,6 +90,12 @@ private class ParsedArgs(private val map: Map<String, List<String>>) {
 
     fun list(name: String): List<String> =
         map[name]?.flatMap { it.split(",") }?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
+
+    fun optional(name: String): String? {
+        val values = map[name] ?: return null
+        require(values.size == 1) { "参数 --$name 只能指定一次" }
+        return values.single()
+    }
 }
 
 private fun parseArgs(raw: Array<String>): ParsedArgs {

@@ -4,6 +4,10 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URL
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import com.taotao.music.update.PatchActivationMode
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -58,5 +62,27 @@ class HotfixDownloadValidationTest {
 
         assertThrows(IOException::class.java) { resolvePatchRedirect(current, "/next", 5) }
         assertThrows(IOException::class.java) { resolvePatchRedirect(current, null, 0) }
+    }
+
+    @Test
+    fun restartModeRequiresMatchingPackageMarker() {
+        val file = File.createTempFile("restart-patch", ".apk")
+        try {
+            ZipOutputStream(file.outputStream()).use { zip ->
+                zip.putNextEntry(ZipEntry("classes.dex")); zip.write(byteArrayOf(1)); zip.closeEntry()
+                zip.putNextEntry(ZipEntry("META-INF/hotupdate-engine")); zip.write("restart\n".toByteArray()); zip.closeEntry()
+            }
+
+            validatePatchEngine(file, PatchActivationMode.RESTART)
+            assertThrows(IOException::class.java) { validatePatchEngine(file, PatchActivationMode.IMMEDIATE) }
+
+            ZipOutputStream(file.outputStream()).use { zip ->
+                zip.putNextEntry(ZipEntry("classes.dex")); zip.write(byteArrayOf(1)); zip.closeEntry()
+            }
+            assertThrows(IOException::class.java) { validatePatchEngine(file, PatchActivationMode.RESTART) }
+            validatePatchEngine(file, PatchActivationMode.IMMEDIATE)
+        } finally {
+            file.delete()
+        }
     }
 }

@@ -1,6 +1,7 @@
 package io.autopatch.core
 
 import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassWriter
 import org.objectweb.asm.Handle
 import org.objectweb.asm.Opcodes
 import org.objectweb.asm.Type
@@ -51,6 +52,9 @@ data class ScannedClass(
     val isInterface: Boolean,
     val fields: Set<String>, // "name:descriptor"
     val methods: Map<String, MethodInfo>, // key -> info
+    /** Class-wide semantic fingerprint, including header/annotations/fields/initializers but not debug tables. */
+    val classFingerprint: String,
+    val superName: String? = null,
 )
 
 /** 一批类的扫描结果，按内部名索引。 */
@@ -121,8 +125,13 @@ object ClassScanner {
                 portabilityIssues = portabilityIssuesOf(method, node.name),
             )
         }
+        // Serialize the complete semantic class shape, not only method bodies. This catches
+        // superclass/interface/access/annotation/constant-value changes for restart overlays.
+        val normalizedClass = ClassWriter(0).also(node::accept).toByteArray()
+        val classFingerprint = MessageDigest.getInstance("SHA-256").digest(normalizedClass)
+            .joinToString("") { "%02x".format(it) }
         // ClassNode.name 就是内部名（斜杠形式）。
-        return ScannedClass(node.name, isInterface, fields, methods)
+        return ScannedClass(node.name, isInterface, fields, methods, classFingerprint, node.superName)
     }
 
     /**

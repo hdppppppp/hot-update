@@ -1,9 +1,9 @@
 # autopatch
 
-> Android 方法级热修复的**补丁自动生成器**。诊断 base→head 两次构建的差异，判定能否热修，并自动生成可下发的补丁 DEX。
+> Android 热修复的**补丁自动生成器**。诊断 base→head 两次构建的差异，判定能否热修，并生成两类可下发 DEX。
 
 这是一个独立的 JVM 工具项目（自带 `settings.gradle.kts`，可整目录拎出去开源），
-面向「编译期插桩 + 运行时方法分发」这一路热修方案（与美团 Robust 同模型）。
+即时引擎面向「编译期插桩 + 运行时方法分发」（Robust 同类模型）；重启引擎输出整类 DEX 覆盖，采用 Tinker/QZone 一类的启动期类路径替换思路。
 插桩与运行时由接入方提供（桃桃音乐侧：`build-logic` 的 `com.taotao.hotfix` 插件 +
 `androidApp` 的 `com.taotao.music.hotfix` 运行时）。
 
@@ -30,6 +30,19 @@
 类级（内部名含 `$` 的合成类整类排除、`TaotaoApplication`、hotfix 运行时包）与方法级
 （接口/抽象/native/构造器/`<clinit>`/合成方法）。
 
+## 两种引擎
+
+| 引擎 | 运行时效果 | 支持范围 | 选择方式 |
+| --- | --- | --- | --- |
+| `immediate`（默认） | 下载、校验后当前进程立即分发到修改过的方法 | 只能改符合闸门约束的已有方法体；不能给已有类增删字段/方法 | `--engine immediate` |
+| `restart` | 下载后先暂存；下一次进程启动时把整类 DEX 放到宿主 DEX 前面 | 可覆盖完整类定义，包括已有类的方法、构造器、字段、类初始化，以及新增类和辅助类 | `--engine restart` |
+
+重启引擎复制每个变化类在 head 构建中的完整 `.class`，而不是把旧的 `PatchEntry` 延后执行；因此新增字段和方法确实会出现在 DEX 中。由于基线 DEX 的类定义无法被删除，**删除类的变更必须整包**。所有变化类和新增类仍受 `--allow` 限制；需把跨模块依赖的 base/head 编译目录全部纳入扫描。
+
+整类替换只能在目标类第一次加载前完成，宿主必须在 `Application.attachBaseContext` 的早期调用 `HotUpdate.installPatches`。已加载类（包括 Application 子类自身）无法替换；这也意味着不可用于修复启动期已经执行的类初始化。重启模式当前只处理 DEX 类，不包含 Android resources/resource ID 或 `.so` 更新。运行时通过 Android `DexPathList` 私有实现前置元素，需在目标 Android API/ROM 矩阵和真机上做启动、构造器、资源及回滚验证后再扩大放量。
+
+两种引擎的补丁产物格式不同，同一宿主版本下每个 `patchVersion` 的**文件内容与生效模式都不可变**；更改文件或切换引擎必须递增补丁版本。
+
 ## 管线
 
 ```
@@ -37,7 +50,8 @@
                                                           并收集不可移植结构（super 调用、new 宿主类型等）
 ② diff    diff(base, head)                              → 变化/新增/删除的方法、字段、类
 ③ 闸门    HotfixGate.evaluate(diff, config)             → Eligible(可热修方法键) | Rejected(必须整包，逐条原因)
-④ 生成    PatchEmitter.emit(...)                        → 补丁入口类（impl$i 静态方法 + Refl 反射改写）
+④ 生成    --engine immediate → PatchEmitter.emit(...)    → 补丁入口类（impl$i 静态方法 + Refl 反射改写）
+          --engine restart   → 复制变化类的完整 head 字节码 → 整类覆盖定义
 ⑤ 打包    （交给宿主的 :patch:buildPatch）               → d8 打成补丁 DEX
 ```
 
@@ -90,9 +104,20 @@
 ```bash
 autopatch --base <androidApp的kotlin-classes>,<shared的kotlin-classes> \
           --head <修好后的androidApp>,<修好后的shared> \
-          --out <outDir> [--host com/taotao/music] \
+          --out <outDir> [--engine immediate|restart] [--host com/taotao/music] \
           [--allow com/taotao/music/data/,com/taotao/music/player/,com/taotao/music/update/]
 ```
+
+生成重启生效补丁的例子：
+
+```powershell
+autopatch --base "base-app;shared-base" --head "fixed-app;shared-fixed" `
+  --out build/restart-patch-classes --engine restart `
+  --allow com/taotao/music/data/,com/taotao/music/player/,com/taotao/music/update/
+.\gradlew.bat :patch:buildPatch -PpatchClasses="build/restart-patch-classes" -PpatchVersion=12 -PpatchEngine=restart
+```
+
+上传生成的 `patch-12.apk` 后，在后台发布时选择 **重启后生效**；即时补丁使用默认引擎并选择 **即时生效**。两边模式必须匹配。
 
 - `--base` / `--head` 支持逗号分隔多目录；同一内部名不允许出现在两个目录里。
 - `--allow` 未传时默认取插桩三包（**必须与 build-logic 的

@@ -27,6 +27,10 @@ data class DiffResult(
     val fieldChanges: List<FieldChange>,
     val addedClasses: Set<String>,
     val removedClasses: Set<String>,
+    /** Existing classes whose full semantic definition differs between base and head. */
+    val changedClasses: Set<String> = emptySet(),
+    /** Changed or added classes that are Application subclasses and load before attachBaseContext. */
+    val applicationClasses: Set<String> = emptySet(),
 ) {
     val changedMethods: List<MethodChange> get() = methodChanges.filter { it.kind == MethodChangeKind.CHANGED }
     val addedMethods: List<MethodChange> get() = methodChanges.filter { it.kind == MethodChangeKind.ADDED }
@@ -45,6 +49,8 @@ fun diff(base: Scan, head: Scan): DiffResult {
 
     val addedClasses = head.classes.keys - base.classes.keys
     val removedClasses = base.classes.keys - head.classes.keys
+    val changedClasses = (base.classes.keys intersect head.classes.keys)
+        .filterTo(sortedSetOf()) { name -> base.classes.getValue(name).classFingerprint != head.classes.getValue(name).classFingerprint }
 
     // 只在两边都存在的类里比方法；新增/删除整类单独记在 addedClasses/removedClasses。
     for ((internalName, baseClass) in base.classes) {
@@ -79,5 +85,16 @@ fun diff(base: Scan, head: Scan): DiffResult {
         }
     }
 
-    return DiffResult(methodChanges, fieldChanges, addedClasses, removedClasses)
+    fun isApplicationClass(start: String): Boolean {
+        val visited = HashSet<String>()
+        var current: String? = start
+        while (current != null && visited.add(current)) {
+            if (current == "android/app/Application") return true
+            current = head.classes[current]?.superName ?: base.classes[current]?.superName
+        }
+        return false
+    }
+    val applicationClasses = (changedClasses + addedClasses).filterTo(sortedSetOf(), ::isApplicationClass)
+
+    return DiffResult(methodChanges, fieldChanges, addedClasses, removedClasses, changedClasses, applicationClasses)
 }

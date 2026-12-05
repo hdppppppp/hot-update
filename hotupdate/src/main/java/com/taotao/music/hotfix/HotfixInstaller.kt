@@ -11,7 +11,9 @@ import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.zip.Adler32
 import java.util.zip.ZipFile
+import java.util.zip.ZipException
 
 /**
  * 下载并应用热修复补丁。
@@ -282,26 +284,129 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
 
 /** The mode marker prevents a method-dispatch DEX from being silently accepted as a class overlay. */
 internal fun validatePatchEngine(file: File, requestedMode: PatchActivationMode) {
-    val marker = try {
+    try {
         ZipFile(file).use { zip ->
-            val entry = zip.getEntry("META-INF/hotupdate-engine") ?: return@use null
-            zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readLine()?.trim()?.lowercase() }
+            val entries = zip.entries().toList()
+            val markerEntries = entries.filter { it.name == PATCH_ENGINE_MARKER }
+            if (markerEntries.size > 1) throw IOException("补丁包包含重复的引擎标记")
+            val markerEntry = markerEntries.firstOrNull()
+            val marker = markerEntry?.let {
+                zip.getInputStream(it).bufferedReader(Charsets.UTF_8).use { reader ->
+                    reader.readLine()?.trim()?.lowercase()
+                }
+            }
+            val actualMode = when (marker) {
+                null, "immediate" -> PatchActivationMode.IMMEDIATE
+                "restart" -> PatchActivationMode.RESTART
+                else -> throw IOException("补丁引擎标记无效：$marker")
+            }
+            if (actualMode != requestedMode) {
+                throw IOException("补丁内容是 $actualMode 格式，服务端声明为 $requestedMode，拒绝安装")
+            }
+            // Marked packages are produced by :patch:buildPatch. Validate their DEX container now,
+            // while the candidate is still inactive, instead of discovering a truncated/corrupt DEX
+            // only after promoting it at process startup. Unmarked immediate payloads remain compatible.
+            if (marker != null || requestedMode == PatchActivationMode.RESTART) {
+                validatePatchDexEntries(zip, entries)
+            }
         }
-    } catch (error: Exception) {
+    } catch (error: ZipException) {
         if (requestedMode == PatchActivationMode.RESTART) {
             throw IOException("重启模式补丁必须是带有引擎标记的 DEX 补丁包", error)
         }
         return // Legacy immediate payloads may be raw DEX or old unmarked ZIP files.
     }
-    val actualMode = when (marker) {
-        null, "immediate" -> PatchActivationMode.IMMEDIATE
-        "restart" -> PatchActivationMode.RESTART
-        else -> throw IOException("补丁引擎标记无效：$marker")
+}
+
+private const val PATCH_ENGINE_MARKER = "META-INF/hotupdate-engine"
+private const val DEX_HEADER_SIZE = 0x70
+private const val MAX_PATCH_DEX_SIZE = 32L * 1024 * 1024
+private val DEX_ENTRY_PATTERN = Regex("classes(?:([2-9]|[1-9][0-9]+))?[.]dex")
+private val SUPPORTED_DEX_VERSIONS = setOf("035", "037", "038", "039", "040")
+
+private fun validatePatchDexEntries(zip: ZipFile, entries: List<java.util.zip.ZipEntry>) {
+    val dexLikeEntries = entries.filter { it.name.startsWith("classes") && it.name.endsWith(".dex") }
+    if (dexLikeEntries.any { !DEX_ENTRY_PATTERN.matches(it.name) }) {
+        throw IOException("补丁包 DEX 条目命名无效")
     }
-    if (actualMode != requestedMode) {
-        throw IOException("补丁内容是 $actualMode 格式，服务端声明为 $requestedMode，拒绝安装")
+    val dexEntries = entries.filter { DEX_ENTRY_PATTERN.matches(it.name) }
+    if (dexEntries.isEmpty()) throw IOException("补丁包不包含 classes.dex")
+    if (dexEntries.map { it.name }.toSet().size != dexEntries.size) {
+        throw IOException("补丁包包含重复的 DEX 条目")
+    }
+    val indexed = dexEntries.map { entry ->
+        val match = DEX_ENTRY_PATTERN.matchEntire(entry.name)!!
+        val suffix = match.groupValues[1]
+        val index = when {
+            suffix.isEmpty() -> 1
+            else -> suffix.toIntOrNull() ?: throw IOException("补丁 DEX 条目编号无效：${entry.name}")
+        }
+        index to entry
+    }.sortedBy { it.first }
+    if (indexed.map { it.first } != (1..indexed.size).toList()) {
+        throw IOException("补丁包 DEX 条目编号不连续")
+    }
+    var totalSize = 0L
+    for ((_, entry) in indexed) {
+        if (entry.size < DEX_HEADER_SIZE || entry.size > MAX_PATCH_DEX_SIZE - totalSize) {
+            throw IOException("补丁 DEX 大小无效或超过允许上限：${entry.name}")
+        }
+        totalSize += entry.size
+        zip.getInputStream(entry).use { input -> validateDexFile(input, entry.size, entry.name) }
     }
 }
+
+/** Validate DEX framing plus the format's SHA-1 signature and Adler-32 checksum in a stream. */
+private fun validateDexFile(input: InputStream, entrySize: Long, entryName: String) {
+    val header = ByteArray(DEX_HEADER_SIZE)
+    var headerBytes = 0
+    while (headerBytes < header.size) {
+        val read = input.read(header, headerBytes, header.size - headerBytes)
+        if (read < 0) throw IOException("补丁 DEX 头部不完整：$entryName")
+        if (read == 0) continue
+        headerBytes += read
+    }
+    val version = String(header, 4, 3, Charsets.US_ASCII)
+    if (header[0] != 'd'.code.toByte() || header[1] != 'e'.code.toByte() ||
+        header[2] != 'x'.code.toByte() || header[3] != '\n'.code.toByte() ||
+        header[7] != 0.toByte() || version !in SUPPORTED_DEX_VERSIONS
+    ) throw IOException("补丁 DEX magic/version 无效：$entryName")
+    if (readDexUInt(header, 32) != entrySize || readDexUInt(header, 36) != DEX_HEADER_SIZE.toLong() ||
+        readDexUInt(header, 40) != DEX_ENDIAN_CONSTANT
+    ) throw IOException("补丁 DEX 文件头与实际大小不匹配：$entryName")
+    if (readDexUInt(header, 96) <= 0L) throw IOException("补丁 DEX 不包含任何类定义：$entryName")
+
+    val signature = MessageDigest.getInstance("SHA-1")
+    signature.update(header, 32, header.size - 32)
+    val checksum = Adler32().apply { update(header, 12, header.size - 12) }
+    var totalRead = header.size.toLong()
+    val buffer = ByteArray(16 * 1024)
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        if (read == 0) continue
+        totalRead += read
+        if (totalRead > entrySize || totalRead > MAX_PATCH_DEX_SIZE) {
+            throw IOException("补丁 DEX 实际内容超过声明大小：$entryName")
+        }
+        signature.update(buffer, 0, read)
+        checksum.update(buffer, 0, read)
+    }
+    if (totalRead != entrySize) throw IOException("补丁 DEX 实际内容与声明大小不符：$entryName")
+    if (readDexUInt(header, 8) != checksum.value) throw IOException("补丁 DEX Adler-32 校验失败：$entryName")
+    val actualSignature = signature.digest()
+    if (!header.copyOfRange(12, 32).contentEquals(actualSignature)) {
+        throw IOException("补丁 DEX SHA-1 签名校验失败：$entryName")
+    }
+}
+
+private fun readDexUInt(bytes: ByteArray, offset: Int): Long =
+    (bytes[offset].toLong() and 0xff) or
+        ((bytes[offset + 1].toLong() and 0xff) shl 8) or
+        ((bytes[offset + 2].toLong() and 0xff) shl 16) or
+        ((bytes[offset + 3].toLong() and 0xff) shl 24)
+
+private const val DEX_ENDIAN_CONSTANT = 0x12345678L
 
 enum class PatchInstallResult { SKIPPED, ACTIVATED, PENDING_RESTART }
 

@@ -38,6 +38,31 @@ class HotfixStore internal constructor(private val preferences: SharedPreference
         val pendingMode: PatchActivationMode = PatchActivationMode.IMMEDIATE,
     )
 
+    /** An on-disk artifact identity; patch versions are scoped to a host version. */
+    internal data class PatchArtifact(val version: Int, val targetVersionCode: Long)
+
+    /** Files that must remain available for the active patch, staged candidate, or rollback. */
+    internal fun protectedPatchArtifacts(): Set<PatchArtifact> = synchronized(stateLock) {
+        buildSet {
+            fun addIfValid(version: Int, target: Long) {
+                if (version > 0 && target > 0L) add(PatchArtifact(version, target))
+            }
+
+            addIfValid(patchVersion(), targetVersionCode())
+            addIfValid(pendingPatchVersion(), pendingTargetVersionCode())
+            if (preferences.getBoolean(KEY_HAS_PREVIOUS, false)) {
+                addIfValid(
+                    preferences.getInt(KEY_PREVIOUS_VERSION, 0),
+                    preferences.getLong(KEY_PREVIOUS_TARGET, 0L),
+                )
+                addIfValid(
+                    preferences.getInt(KEY_PREVIOUS_PENDING_VERSION, 0),
+                    preferences.getLong(KEY_PREVIOUS_PENDING_TARGET, 0L),
+                )
+            }
+        }
+    }
+
     /** 当前应生效的补丁版本，0 表示没有。 */
     fun patchVersion(): Int = preferences.getInt(KEY_VERSION, 0)
 

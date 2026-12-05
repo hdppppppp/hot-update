@@ -138,6 +138,25 @@ class HotfixStoreTest {
     }
 
     @Test
+    fun protectedArtifactsIncludeActivePendingAndBothRollbackReferences() {
+        val store = HotfixStore(MemoryPreferences())
+        store.install(1, 71L, pendingAttempt = false)
+        store.stagePending(2, 71L, PatchActivationMode.RESTART)
+        store.stageReplacement(3, 71L)
+        store.stagePending(4, 71L, PatchActivationMode.RESTART)
+
+        assertEquals(
+            setOf(
+                HotfixStore.PatchArtifact(1, 71L),
+                HotfixStore.PatchArtifact(2, 71L),
+                HotfixStore.PatchArtifact(3, 71L),
+                HotfixStore.PatchArtifact(4, 71L),
+            ),
+            store.protectedPatchArtifacts(),
+        )
+    }
+
+    @Test
     fun failedPendingCandidateCommitKeepsTheCurrentActivePatch() {
         val preferences = MemoryPreferences()
         val store = HotfixStore(preferences)

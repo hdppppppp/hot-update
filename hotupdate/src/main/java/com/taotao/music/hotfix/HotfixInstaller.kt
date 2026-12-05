@@ -51,7 +51,23 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
         installLocked(patch, installedVersionCode, activePatchVersion)
     }
 
-    private fun installLocked(patch: AvailablePatch, installedVersionCode: Long, activePatchVersion: Int): PatchInstallResult {
+    private fun installLocked(
+        patch: AvailablePatch,
+        installedVersionCode: Long,
+        activePatchVersion: Int,
+    ): PatchInstallResult = try {
+        installLockedUnsafe(patch, installedVersionCode, activePatchVersion)
+    } finally {
+        // Installation runs on the update IO dispatcher. This also cleans stale artifacts
+        // after successful activation, rejection recovery, or a staged restart update.
+        runCatching { pruneInactivePatchArtifacts(appContext.filesDir) { store.protectedPatchArtifacts() } }
+    }
+
+    private fun installLockedUnsafe(
+        patch: AvailablePatch,
+        installedVersionCode: Long,
+        activePatchVersion: Int,
+    ): PatchInstallResult {
         if (patch.targetVersionCode != installedVersionCode) {
             val message = "补丁 ${patch.patchVersion} 是给版本 ${patch.targetVersionCode} 的，本机是 $installedVersionCode，不适用"
             Log.i(TAG, message)
@@ -279,7 +295,7 @@ class HotfixInstaller(context: Context, private val userAgent: String) {
         const val MAX_PATCH_SIZE = 32L * 1024 * 1024
         val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         // 多个管理器/Installer 实例也不能并发写同一个 .part 文件或相互覆盖失败恢复。
-        val installationLock = Any()
+        val installationLock = patchArtifactLock
     }
 }
 

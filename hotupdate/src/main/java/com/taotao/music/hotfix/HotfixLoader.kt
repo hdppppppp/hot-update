@@ -42,6 +42,16 @@ object HotfixLoader {
      */
     fun apply(context: Context, installedVersionCode: Long): Int {
         val store = HotfixStore(context)
+        try {
+            return applyStoredPatches(context, store, installedVersionCode)
+        } finally {
+            // Startup can follow a successful confirmation or rollback. Keep every artifact
+            // still referenced by durable state, and collect only unreferenced patch APKs.
+            runCatching { pruneInactivePatchArtifacts(context.filesDir) { store.protectedPatchArtifacts() } }
+        }
+    }
+
+    private fun applyStoredPatches(context: Context, store: HotfixStore, installedVersionCode: Long): Int {
         val previousVersion = store.patchVersion()
         if (previousVersion > 0 && store.attempts() > 0) {
             val previousTarget = store.targetVersionCode()
@@ -321,6 +331,37 @@ object HotfixLoader {
         return scoped.takeIf { it.isFile } ?: patchFile(context, patchVersion)
     }
 }
+
+/** Remove old scoped and legacy patch APKs without touching artifacts still referenced by state. */
+internal fun pruneInactivePatchArtifacts(
+    filesDir: File,
+    protectedArtifacts: () -> Set<HotfixStore.PatchArtifact>,
+): Int = synchronized(patchArtifactLock) {
+    val directory = File(filesDir, "hotfix")
+    val files = directory.listFiles() ?: return@synchronized 0
+    // Read durable state only after acquiring the same lock used by publication; otherwise a
+    // stale snapshot taken before waiting could delete a just-staged candidate.
+    val retainedArtifacts = protectedArtifacts()
+    val retainedNames = buildSet {
+        retainedArtifacts.forEach { artifact ->
+            add("patch-${artifact.targetVersionCode}-v${artifact.version}.apk")
+            // Older runtime versions stored patch-$version.apk without host-version scoping.
+            add("patch-${artifact.version}.apk")
+        }
+    }
+    var removed = 0
+    files.filter {
+        it.isFile && PATCH_ARTIFACT_FILE.matches(it.name) &&
+            (it.name.endsWith(".part") || it.name.removeSuffix(".part") !in retainedNames)
+    }
+        .forEach { if (it.delete()) removed++ }
+    removed
+}
+
+/** Serializes patch publication with orphan cleanup so a freshly downloaded candidate is not removed. */
+internal val patchArtifactLock = Any()
+
+private val PATCH_ARTIFACT_FILE = Regex("patch-[0-9]+(?:-v[0-9]+)?[.]apk(?:[.]part)?")
 
 /** Put all overlay elements before the base class path while preserving the runtime array type. */
 internal fun prependDexElements(baseElements: Any, patchElements: Any): Any {

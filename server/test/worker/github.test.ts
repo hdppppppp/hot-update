@@ -252,7 +252,7 @@ describe("GitHub Release webhook synchronization", () => {
     await configure();
     const item = await publication(manifest({
       release: undefined,
-      patches: [{ asset: "patch.apk", targetVersionCode: 1, patchVersion: 3, sha256: PATCH_SHA }],
+      patches: [{ asset: "patch.apk", targetVersionCode: 1, patchVersion: 3, sha256: PATCH_SHA, activationMode: "restart" }],
     }));
     delete item.event.release.assets[0]!.digest;
     delete item.event.release.assets[2]!.digest;
@@ -260,11 +260,11 @@ describe("GitHub Release webhook synchronization", () => {
     await success(await deliver(item.event));
     expect(await releases()).toEqual([]);
     expect(await patches()).toMatchObject([{ target_version_code: 1, patch_version: 3, patch_sha256: PATCH_SHA }]);
-    const bootstrap = await success<{ update: { available: boolean }; patch: { available: boolean; targetVersionCode?: number; patchVersion?: number; sha256?: string } }>(
+    const bootstrap = await success<{ update: { available: boolean }; patch: { available: boolean; targetVersionCode?: number; patchVersion?: number; sha256?: string; activationMode?: "immediate" | "restart" } }>(
       await request(`${base()}/bootstrap?versionCode=1&sdk=35&deviceId=test-device`),
     );
     expect(bootstrap.update.available).toBe(false);
-    expect(bootstrap.patch).toMatchObject({ available: true, targetVersionCode: 1, patchVersion: 3, sha256: PATCH_SHA });
+    expect(bootstrap.patch).toMatchObject({ available: true, targetVersionCode: 1, patchVersion: 3, sha256: PATCH_SHA, activationMode: "restart" });
     const otherBase = await success<{ patch: { available: boolean } }>(await request(`${base()}/bootstrap?versionCode=2&sdk=35&deviceId=test-device`));
     expect(otherBase.patch.available).toBe(false);
   });

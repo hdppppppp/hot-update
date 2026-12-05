@@ -33,6 +33,8 @@ const appPath = (scope: Scope, suffix: string) => `/api/v1/apps/${encodeURICompo
 const sameScope = (a: Scope, b: Scope) => a.token === b.token && a.appId === b.appId && a.channel === b.channel;
 const errorText = (error: unknown) => error instanceof Error ? error.message : "操作失败，请稍后重试。";
 const sizeText = (bytes: number) => !bytes ? "大小未登记" : bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+const patchModeLabel = (mode: Patch["activation_mode"]) => mode === "restart" ? "重启后生效" : "即时生效";
+const patchModeColor = (mode: Patch["activation_mode"]) => mode === "restart" ? "processing" : "cyan";
 const dateText = (value: number) => new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(value));
 const integerRule = (min = 1, max = Number.MAX_SAFE_INTEGER) => ({ required: true, validator: (_: unknown, value: unknown) => value !== undefined && value !== null && Number.isSafeInteger(value) && Number(value) >= min && Number(value) <= max ? Promise.resolve() : Promise.reject(new Error(`请输入 ${min} 至 ${max} 的整数`)) });
 const httpsRule = { validator: (_: unknown, value: string | undefined) => { if (!value) return Promise.resolve(); try { https(value); return Promise.resolve(); } catch (error) { return Promise.reject(error); } } };
@@ -143,7 +145,7 @@ function GithubSettings({ app, token, onUnauthorized }: { app: Application; toke
   };
   let webhookUrl = "";
   try { if (data?.webhookPath) webhookUrl = new URL(data.webhookPath, location.origin).href; } catch { /* 等待有效配置 */ }
-  const manifest = JSON.stringify({ schemaVersion: 1, appId: app.app_id, packageName: app.package_name, release: { asset: "app.apk", versionCode: 100, versionName: "1.0.0", minSdk: 24, releaseNote: "本次更新说明" }, patches: [{ asset: "patch.apk", targetVersionCode: 99, patchVersion: 1, note: "修复说明" }] }, null, 2);
+  const manifest = JSON.stringify({ schemaVersion: 1, appId: app.app_id, packageName: app.package_name, release: { asset: "app.apk", versionCode: 100, versionName: "1.0.0", minSdk: 24, releaseNote: "本次更新说明" }, patches: [{ asset: "patch.apk", targetVersionCode: 99, patchVersion: 1, activationMode: "restart", note: "修复说明" }] }, null, 2);
   const columns: TableColumnsType<GithubDelivery> = [
     { title: "Release", dataIndex: "releaseTag", width: 140, render: (value: string) => <strong>{value || "—"}</strong> },
     { title: "结果", dataIndex: "status", width: 100, render: (value: GithubDelivery["status"]) => <Tag color={value === "synced" ? "success" : "error"}>{value === "synced" ? "已同步" : "失败"}</Tag> },
@@ -184,7 +186,7 @@ function GithubSettings({ app, token, onUnauthorized }: { app: Application; toke
           <li><strong>上传清单并发布 Release</strong><p>将固定名称 <code>hotupdate.json</code> 与清单中引用的 APK / 补丁文件作为同一次 Release 的资产上传。正式 Release 与预发布分别写入配置的渠道。</p></li>
         </ol>
         <div className="github-code-header"><span>hotupdate.json 示例</span><Button size="small" icon={<Icon name="copy" />} onClick={() => void copy(manifest, "清单示例")}>复制示例</Button></div><pre className="github-code"><code>{manifest}</code></pre>
-        <p className="github-note"><code>schemaVersion</code> 固定为 1，<code>appId</code> 与 <code>packageName</code> 须匹配当前应用。<code>release</code> 和 <code>patches</code> 可按需保留，<code>asset</code> 须精确匹配资产文件名。</p>
+        <p className="github-note"><code>schemaVersion</code> 固定为 1，<code>appId</code> 与 <code>packageName</code> 须匹配当前应用。<code>release</code> 和 <code>patches</code> 可按需保留，<code>asset</code> 须精确匹配资产文件名。补丁 <code>activationMode</code> 可设为 <code>immediate</code> 或 <code>restart</code>；省略时默认为即时模式，重启模式须上传整类 DEX 覆盖补丁。</p>
         <p className="github-note"><code>sha256</code> 可填 64 位十六进制校验值；省略时使用 GitHub 资产的 <code>digest</code>。整包还可设置 <code>minSdk</code>、<code>releaseNote</code>，补丁可设置 <code>note</code>。</p>
       </div></section>
     </div>
@@ -359,7 +361,7 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
     { title: "发布时间", dataIndex: "published_at", width: 130, render: (value: number) => <span className="cell-secondary nowrap">{dateText(value)}</span> }, { title: "操作", key: "actions", width: 168, align: "right", render: (_, record) => rowActions(record, false) },
   ];
   const patchColumns: TableColumnsType<Patch> = [
-    { title: "补丁信息", width: 290, render: (_, record) => <div className="version-cell"><span className="record-icon patch-icon"><Icon name="patches" /></span><div className="version-detail"><div className="cell-primary">补丁 #{record.patch_version} <Tag color={record.activation_mode === "restart" ? "processing" : "cyan"}>{record.activation_mode === "restart" ? "重启后生效" : "即时生效"}</Tag></div><div className="cell-secondary truncate" title={record.note}>{record.note || "暂无补丁说明"}</div></div></div> },
+    { title: "补丁信息", width: 290, render: (_, record) => <div className="version-cell"><span className="record-icon patch-icon"><Icon name="patches" /></span><div className="version-detail"><div className="cell-primary">补丁 #{record.patch_version} <Tag color={patchModeColor(record.activation_mode)}>{patchModeLabel(record.activation_mode)}</Tag></div><div className="cell-secondary truncate" title={record.note}>{record.note || "暂无补丁说明"}</div></div></div> },
     { title: "目标版本", dataIndex: "target_version_code", width: 110, render: (value: number) => <span className="version-code">#{value}</span> }, { title: "发布状态", width: 120, render: (_, record) => status(record) }, { title: "灰度放量", dataIndex: "rollout_percent", width: 140, render: rolloutCell },
     { title: "补丁文件", width: 130, render: (_, record) => <><div className="file-size">{sizeText(record.patch_size)}</div><div className="cell-secondary">{record.patch_url ? "HTTPS 下载" : "需登记下载地址"}</div></> }, { title: "操作", width: 125, align: "right", render: (_, record) => rowActions(record, true) },
   ];
@@ -372,7 +374,7 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
   const query = search.trim().toLocaleLowerCase();
   const matchesStatus = (record: Release | Patch) => statusFilter === "all" || Boolean(record.enabled) === (statusFilter === "enabled");
   const filteredReleases = releases.filter((record) => matchesStatus(record) && `${record.version_name} ${record.version_code} ${record.release_note}`.toLocaleLowerCase().includes(query));
-  const filteredPatches = patches.filter((record) => matchesStatus(record) && `${record.patch_version} ${record.target_version_code} ${record.note}`.toLocaleLowerCase().includes(query));
+  const filteredPatches = patches.filter((record) => matchesStatus(record) && `${record.patch_version} ${record.target_version_code} ${patchModeLabel(record.activation_mode)} ${record.note}`.toLocaleLowerCase().includes(query));
   const filteredConfigs = configs.filter((record) => `${record.key} ${record.value}`.toLocaleLowerCase().includes(query));
   const visibleCount = view === "releases" ? filteredReleases.length : view === "patches" ? filteredPatches.length : filteredConfigs.length;
   const recordCount = view === "releases" ? releases.length : view === "patches" ? patches.length : configs.length;
@@ -406,7 +408,7 @@ function Console({ colorTheme }: { colorTheme: ReturnType<typeof useColorTheme> 
   const editorTitle = !editor ? "" : editor.kind === "app" ? editor.record ? "修改应用名称" : "注册新应用" : editor.kind === "publication" ? editor.patch ? "发布热修补丁" : "发布整包版本" : editor.kind === "edit-release" ? `编辑版本 ${editor.record.version_name}` : editor.kind === "rollout" ? "调整放量与状态" : editor.kind === "toggle" ? `${editor.record.enabled ? "停用" : "启用"}${editor.patch ? "补丁" : "版本"}` : editor.kind === "delete-config" ? "删除配置项" : editor.record ? "编辑远程配置" : "新增远程配置";
   const destructive = editor?.kind === "delete-config" || editor?.kind === "toggle" && Boolean(editor.record.enabled);
   const mobilePublication = (record: Release | Patch, patch: boolean) => <article className="mobile-record" key={record.id}>
-    <div className="mobile-record-head"><div className="version-cell"><span className={"record-icon" + (patch ? " patch-icon" : "")}><Icon name={patch ? "patches" : "box"} /></span><div><h3>{patch ? `补丁 #${(record as Patch).patch_version}` : (record as Release).version_name}</h3><span className="version-code">{patch ? `目标版本 #${(record as Patch).target_version_code}` : `#${(record as Release).version_code}`}</span></div></div>{status(record)}</div>
+    <div className="mobile-record-head"><div className="version-cell"><span className={"record-icon" + (patch ? " patch-icon" : "")}><Icon name={patch ? "patches" : "box"} /></span><div><h3>{patch ? `补丁 #${(record as Patch).patch_version}` : (record as Release).version_name}{patch && <Tag color={patchModeColor((record as Patch).activation_mode)}>{patchModeLabel((record as Patch).activation_mode)}</Tag>}</h3><span className="version-code">{patch ? `目标版本 #${(record as Patch).target_version_code}` : `#${(record as Release).version_code}`}</span></div></div>{status(record)}</div>
     <p className="mobile-record-note">{(patch ? (record as Patch).note : (record as Release).release_note) || "暂无发布说明"}</p>
     <div className="mobile-record-meta"><div><span className="muted">灰度放量</span>{rolloutCell(record.rollout_percent)}</div><div><span className="muted">文件大小</span><span className="file-size">{sizeText(patch ? (record as Patch).patch_size : (record as Release).apk_size)}</span></div></div>
     <div className="mobile-record-footer"><span className="cell-secondary">{dateText(record.published_at)}</span>{rowActions(record, patch)}</div>
